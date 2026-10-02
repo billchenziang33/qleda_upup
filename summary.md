@@ -457,6 +457,16 @@ curl.exe -L -o NUL -w "%{http_code} %{size_download}\n" https://qleda-upup-d0g5f
 - Deployed backend as `qleda-api-094` with 100% traffic and unchanged 1 CPU/2 GB, 0–5 instance, port 4000, access, and MySQL configuration.
 - Post-deploy verification: `/health`, `/api/dashboard/version`, and `/api/dashboard` returned HTTP 200; the full Dashboard response took about 0.9 seconds. The three new MySQL indexes were confirmed present through `information_schema.STATISTICS`.
 
+## 2026-09-15 Dashboard maintenance decoupling optimization
+
+- Moved completed-task cleanup and task-evidence reconciliation out of the blocking `/api/dashboard` request path. They now start after the response finishes and are guarded by a 60-second maintenance throttle; the existing 12-hour cleanup throttle remains.
+- Combined the two `task_files` evidence checks into one equivalent predicate and fixed no-expired-task cleanup attempts from repeating on every dashboard request.
+- Changed `/api/dashboard/version` to read the single `dashboard_versions` marker row instead of issuing table-wide COUNT queries.
+- Added single-flight initialization guards for both SQLite and MySQL so concurrent first requests share one schema initialization instead of racing through DDL/migrations.
+- Preserved dashboard response shape, existing task cleanup/evidence behavior, database schema/data, UI, and frontend polling behavior.
+- Verification passed: `node --test apps/api/src/dashboard-performance.test.mjs`, `node --test apps/api/src/personal-tasks.test.mjs apps/api/src/daily-check-scope.test.mjs apps/web/src/personal-workspace.test.mjs`, API/Web TypeScript checks, and `git diff --check`.
+- CloudRun deployment `qleda-api-096` built successfully, reached normal status, and received 100% traffic. Post-deploy `/health` and `/api/dashboard/version` returned HTTP 200; three version checks took about 0.95–1.42 seconds. Existing static hosting also returned HTTP 200. No live `/api/dashboard` probe was used because it triggers the existing maintenance routine.
+
 1. Read this `summary.md`.
 2. Inspect relevant source before editing.
 3. Keep changes minimal and scoped.
@@ -467,3 +477,45 @@ curl.exe -L -o NUL -w "%{http_code} %{size_download}\n" https://qleda-upup-d0g5f
 8. Upload frontend only when frontend changed.
 9. Verify production endpoints after deploy.
 10. Update this `summary.md` with what changed, what was deployed, and what was verified.
+
+## 2026-09-22 Fan secret entry threshold reduced to 1 second
+
+- Changed only the long-press timer in `apps/web/src/CurtainBrandHero.tsx` from `2000` ms to `1000` ms. The existing pointer capture, cancellation, vibration, wind animation, duplicate-trigger guard, and `onSecretLongPress` route callback remain unchanged.
+- Updated the focused assertion in `apps/web/src/personal-workspace.test.mjs` from the two-second threshold to the one-second threshold.
+- No database, API, CloudBase configuration, UI layout, fan model, or other task behavior was changed. The frontend build was uploaded to the existing CloudBase static-hosting root after the user explicitly requested deployment.
+- Verification passed: `node --test apps/web/src/personal-workspace.test.mjs` (2/2), `npm.cmd run typecheck`, and `npm.cmd run build`. Vite completed successfully; it emitted only the existing large Three.js chunk warning.
+- CloudBase hosting upload returned HTTP 200 for `index.html`, the new JavaScript/CSS assets, and the Three.js bundle. The live site returned HTTP 200 with `QULEDA UpUp` and `index.html` references `assets/index-B25AB6gB.js` and `assets/index-BtdSaOBH.css`.
+
+## 2026-09-22 Personal calendar owner selector
+
+- Added a hidden-entry calendar selector for four owners: `Bill`, `Kevin`, `Lan`, and `Monica`. The existing fan long-press route now opens `?personal=1&view=owner-selector`; the original teacher and student entrances remain unchanged.
+- Extended the existing `personal_tasks.ownerId` and `personal_test_subtasks.ownerId` scopes to use `bill`, `kevin`, `lan`, and `monica`. Existing rows under `personal_workspace_owner_v1` are migrated idempotently to `bill`; no task content is deleted or rewritten.
+- Personal calendar, Priority tasks, Test Schedule, task completion, create/edit/delete, and test subtasks now carry the selected owner. The backend validates owner IDs and defaults old direct API callers to Bill for backward compatibility.
+- Added `apps/web/src/PersonalCalendarSelector.tsx` and `apps/web/src/personalCalendarOwners.ts`. The selector keeps the existing QLEDA palette and becomes a single column on narrow screens; password verification is intentionally not enabled yet.
+- Verification passed: API and Web type checks, `node --test apps/api/src/personal-tasks.test.mjs`, `node --test apps/web/src/personal-workspace.test.mjs`, API build, Web build, and `git diff --check`. Browser smoke test showed four selector buttons at mobile width and correct navigation to `?personal=1&owner=bill`.
+- CloudBase deployment completed after explicit approval to include the existing `apps/api/data` payload so historical upload/PDF links remain available. Backend is online as `qleda-api-099` with 100% traffic and `normal` status; the existing 1 CPU/2 GB, 0–5 instance, port 4000, access, and MySQL environment settings were preserved. The prior `qleda-api-096` deployment remains available as the previous version.
+- Uploaded the built frontend to the existing Hosting root `https://qleda-upup-d0g5fyz6hd39722f9-1437709388.tcloudbaseapp.com/`. The first upload attempt lacked the directory flag and returned an upload error; retry with `isDir=true` succeeded for `index.html`, the JavaScript/CSS assets, and the Three.js bundle.
+- Production browser verification passed: the selector showed exactly four entries (`Bill`, `Kevin`, `Lan`, `Monica`); Bill opened `?personal=1&owner=bill` and displayed existing calendar tasks; Kevin opened `?personal=1&owner=kevin` with the independent owner scope; the initial landing page, teacher entrance, and student entrance also loaded normally. No production task creation, edits, deletes, or UI data migrations were performed. The only database-side change is the idempotent legacy owner-id mapping to Bill; task content is preserved.
+
+## Personal Task Refresh Reliability And Range Query
+
+- Reworked `apps/web/src/PersonalWorkspacePage.tsx` refresh to load the visible three-week calendar range and Priority tasks concurrently, then apply each successful response independently. Failed sections keep their previous data and report a partial failure or timeout in the existing status area.
+- Added `apps/web/src/personalTaskRefresh.ts`: each read is limited to two attempts, the first attempt is capped at 8 seconds, retryable network/timeout/408/429/500/502/503/504 failures retry after the default 500 ms (or `Retry-After`), and the refresh shares a 20-second deadline. Caller cancellation is not retried.
+- Added stale-response protection for week/account changes, unmounts, and task mutations. GET requests now omit the JSON `Content-Type`; write request headers and existing mutation behavior are unchanged.
+- Added inclusive `startDate`/`endDate` filtering to `GET /api/personal-tasks`, validating real dates, ordering, and a maximum 31-day range. The legacy `month` query remains supported for Test Schedule. The calendar now uses one range GET instead of one GET per month; Priority remains its own GET.
+- Reviewed MySQL startup initialization: pool existence does not bypass schema readiness; concurrent callers share `schemaReadyPromise`, and initialization failure clears that promise so the next request can retry. No further database code change was needed.
+- Verification passed: API typecheck/build; Web production build; API personal-task tests (4/4); Web refresh/workspace tests (10/10); `git diff --check`. The Web build retains the existing Three.js chunk-size advisory.
+- CloudBase deployment completed after the user re-authorized. API deploy `qleda-api-101` is `normal` with 100% traffic; the existing CloudRun configuration (1 CPU/2 GB, min 0/max 5, port 4000, access policies, and database configuration) remained unchanged.
+- Uploaded the frontend build to the existing Hosting root `https://qleda-upup-d0g5fyz6hd39722f9-1437709388.tcloudbaseapp.com/`. The live index references `assets/index-DsGYhW65.js` and `assets/index-CYkTvMtc.css`; both assets and the homepage returned HTTP 200.
+- Production read-only verification: `/health`, the new inclusive date-range calendar query, legacy month query, and Priority query returned HTTP 200. A 31-day range was accepted; over-31-day, impossible date, reversed range, and mixed `month` plus date-range queries returned HTTP 400. No production task writes were performed.
+- Payload comparison: prior month-by-month cross-month requests returned about 51 KB across calendar/Priority; the new 21-day range plus Priority returned about 18 KB. The concurrent 10-sample post-deploy timings were roughly 964–1022 ms, while earlier warmed baseline samples were roughly 246–270 ms (with one ~1.2 s outlier); these timings used different observed load conditions and do not establish a latency improvement. The verified benefit is fewer GETs for cross-month refresh and a smaller response payload, not a proven reduction in API response time.
+- Online interactive browser smoke tests for Bill calendar and Test Schedule were not available in this session; API endpoint compatibility and static bundle availability were verified directly.
+
+## Personal Task Refresh Rollback
+
+- Per user request, restored the refresh flow to month-based reads for the months touched by the visible three-week calendar, with calendar and Priority data applied together after `Promise.all`, the original generic failure message, and no automatic retry or 20-second deadline. Existing calendar layout, owners, task data, completion/delete/edit behavior, and other UI were preserved.
+- Removed the frontend date-range loader and retry helper; restored the original non-FormData request headers. Reverted the local API route/schema to require month-based calendar queries while preserving owner scoping.
+- Verification passed: focused API/Web tests (7/7), API/Web typecheck, and API/Web production build.
+- Uploaded the restored frontend to the existing Hosting root. Live homepage, restored JS `assets/index-BB-chYDx.js`, CSS, and the month-based Bill calendar API returned HTTP 200.
+- The first CloudRun redeployment call timed out at the MCP 300-second limit, but the deployment continued asynchronously and completed as `qleda-api-102` with 100% traffic. The restored frontend/API now use month-based reads; `/health`, month calendar, and Priority reads returned HTTP 200, while the date-range request returned HTTP 400 as before. CloudRun remained at 1 CPU/2 GB, min 0/max 5, port 4000, and the same access types. No database or task data was changed.
+- GitHub snapshot remains pending: the target repository `billchenziang33/qleda_upup` is public, and local data/credentials include sensitive student records and uploaded files. Do not push those contents while the repository remains public; ask the user to authorize making the repository private or choose a sanitized source-only backup.

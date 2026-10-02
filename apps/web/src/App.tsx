@@ -51,7 +51,9 @@ import {
   uploadTaskFile
 } from "./api";
 import { CurtainBrandHero } from "./CurtainBrandHero";
+import { PersonalCalendarSelector } from "./PersonalCalendarSelector";
 import { PersonalWorkspacePage } from "./PersonalWorkspacePage";
+import { getPersonalCalendarOwner } from "./personalCalendarOwners";
 import type {
   CreateStudentInput,
   CreateTaskInput,
@@ -66,8 +68,18 @@ import type {
   User
 } from "./types";
 
+function getPersonalWorkspaceRoute() {
+  const params = new URLSearchParams(window.location.search);
+  if (params.get("personal") !== "1") return null;
+  const owner = getPersonalCalendarOwner(params.get("owner"));
+  return {
+    owner,
+    view: params.get("view") === "test-schedule" ? "test-schedule" as const : "workspace" as const
+  };
+}
+
 function isPersonalWorkspaceRoute() {
-  return new URLSearchParams(window.location.search).get("personal") === "1";
+  return getPersonalWorkspaceRoute() !== null;
 }
 
 const statusLabels: Record<TaskStatus, string> = {
@@ -92,7 +104,7 @@ const emptyStudentForm: CreateStudentInput = {
 
 const dashboardSyncIntervalMs = 900000;
 const dashboardIdlePauseMs = 5 * 60 * 1000;
-const dashboardInitialRetryDelaysMs = [0, 1500, 3000, 6000, 10000];
+const dashboardInitialRetryDelaysMs = [0, 1500, 3000, 6000, 30000];
 const teacherGuideStorageKey = "qleda-teacher-guide-seen-v2";
 const hiddenTeacherStorageKey = "qleda-hidden-teacher-ids-v1";
 const teacherOnboardingSteps = [
@@ -1719,8 +1731,13 @@ function App() {
     setCorrectionFiles((current) => current.filter((_, itemIndex) => itemIndex !== index));
   }
 
-  if (isPersonalWorkspaceRoute()) {
-    return <PersonalWorkspacePage onExit={() => window.location.assign("/")} />;
+  const personalWorkspaceRoute = getPersonalWorkspaceRoute();
+  if (personalWorkspaceRoute && !personalWorkspaceRoute.owner) {
+    return <PersonalCalendarSelector onExit={() => window.location.assign("/")} onSelect={(ownerId) => window.location.assign(`/?personal=1&owner=${ownerId}`)} />;
+  }
+
+  if (personalWorkspaceRoute?.owner) {
+    return <PersonalWorkspacePage ownerId={personalWorkspaceRoute.owner.id} ownerName={personalWorkspaceRoute.owner.name} onExit={() => window.location.assign("/")} />;
   }
 
   if (!dashboard) {
@@ -1846,7 +1863,7 @@ function App() {
       <section className="top-dashboard">
         <div className="top-dashboard-main">
           <section className="hero-card">
-            <CurtainBrandHero className="teacher-dashboard-curtain" onSecretLongPress={() => window.location.assign("/?personal=1")} />
+            <CurtainBrandHero className="teacher-dashboard-curtain" onSecretLongPress={() => window.location.assign("/?personal=1&view=owner-selector")} />
             <div className="hero-panel teacher-hero-panel">
               <Sparkles size={28} />
               <strong>今日重点</strong>
@@ -2790,7 +2807,7 @@ function LandingPortal({ onTeacher, onStudent }: { onTeacher: () => void; onStud
   return (
     <main className="app-shell portal-shell">
       <section className="portal-hero">
-        <CurtainBrandHero onSecretLongPress={() => window.location.assign("/?personal=1")} />
+        <CurtainBrandHero onSecretLongPress={() => window.location.assign("/?personal=1&view=owner-selector")} />
         <div className="portal-choice-panel">
           <p className="eyebrow">Choose Entrance</p>
           <h2>请选择进入身份</h2>

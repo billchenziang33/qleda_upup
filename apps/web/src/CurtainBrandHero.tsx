@@ -427,7 +427,7 @@ export function CurtainBrandHero({ className = "", onSecretLongPress }: { classN
       secretLongPressTriggeredRef.current = true;
       navigator.vibrate?.(12);
       onSecretLongPress?.();
-        }, 2000);
+        }, 1000);
   }
 
   function handleFanPointerEnd(event?: PointerEvent<HTMLButtonElement>) {

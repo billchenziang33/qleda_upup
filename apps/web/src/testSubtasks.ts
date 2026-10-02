@@ -1,20 +1,21 @@
 import { createPersonalTestSubtask, deletePersonalTestSubtask, getPersonalTestSubtasks, updatePersonalTestSubtask } from "./api";
 import type { PersonalTestSubtask } from "./personalTasks";
+import type { PersonalCalendarOwnerId } from "./personalCalendarOwners";
 
 export type TestSubtask = PersonalTestSubtask;
 
-export function loadTestSubtasks(testTaskId: string) {
-  return getPersonalTestSubtasks(testTaskId);
+export function loadTestSubtasks(testTaskId: string, ownerId: PersonalCalendarOwnerId = "bill") {
+  return getPersonalTestSubtasks(testTaskId, ownerId);
 }
 
-export function createTestSubtask(testTaskId: string, title: string) {
-  return createPersonalTestSubtask({ testTaskId, title });
+export function createTestSubtask(testTaskId: string, title: string, ownerId: PersonalCalendarOwnerId = "bill") {
+  return createPersonalTestSubtask({ testTaskId, title }, ownerId);
 }
 
-export function updateTestSubtask(subtaskId: string, input: { title?: string; completed?: boolean }) {
-  return updatePersonalTestSubtask(subtaskId, input);
+export function updateTestSubtask(subtaskId: string, input: { title?: string; completed?: boolean }, ownerId: PersonalCalendarOwnerId = "bill") {
+  return updatePersonalTestSubtask(subtaskId, input, ownerId);
 }
 
-export function deleteTestSubtask(subtaskId: string) {
-  return deletePersonalTestSubtask(subtaskId);
+export function deleteTestSubtask(subtaskId: string, ownerId: PersonalCalendarOwnerId = "bill") {
+  return deletePersonalTestSubtask(subtaskId, ownerId);
 }

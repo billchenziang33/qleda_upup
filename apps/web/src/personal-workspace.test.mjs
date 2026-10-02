@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 
 const root = new URL("./", import.meta.url);
-const [page, calendar, priority, editor, styles, hero, app, schedule, subtasks] = await Promise.all([
+const [page, calendar, priority, editor, styles, hero, app, schedule, subtasks, selector, owners] = await Promise.all([
   readFile(new URL("./PersonalWorkspacePage.tsx", root), "utf8"),
   readFile(new URL("./PersonalCalendarPlanner.tsx", root), "utf8"),
   readFile(new URL("./PriorityTodoPanel.tsx", root), "utf8"),
@@ -12,7 +12,9 @@ const [page, calendar, priority, editor, styles, hero, app, schedule, subtasks] 
   readFile(new URL("./CurtainBrandHero.tsx", root), "utf8"),
   readFile(new URL("./App.tsx", root), "utf8"),
   readFile(new URL("./TestSchedulePage.tsx", root), "utf8"),
-  readFile(new URL("./testSubtasks.ts", root), "utf8")
+  readFile(new URL("./testSubtasks.ts", root), "utf8"),
+  readFile(new URL("./PersonalCalendarSelector.tsx", root), "utf8"),
+  readFile(new URL("./personalCalendarOwners.ts", root), "utf8")
 ]);
 
 test("personal workspace keeps calendar, priorities, and responsive styling separate", () => {
@@ -23,13 +25,16 @@ test("personal workspace keeps calendar, priorities, and responsive styling sepa
   assert.match(calendar, /personal-calendar-delete/);
   assert.match(calendar, /onViewDate/);
   assert.match(calendar, /onDoubleClick/);
+  assert.match(calendar, /getThreeWeekDates/);
+  assert.match(calendar, /dayTasks\.map/);
   assert.match(priority, /priority-todo-panel/);
   assert.match(priority, /onCreateTask/);
   assert.match(priority, /Add task/);
   assert.match(page, /loadCalendarTasks/);
+  assert.match(page, /Promise\.all\(/);
   assert.match(page, /loadPriorityTasks/);
   assert.match(page, /点击以刷新 Task/);
-  assert.match(page, /refresh\(month\)/);
+  assert.match(page, /refresh\(weekStart\)/);
   assert.match(styles, /\.personal-refresh-button/);
   assert.match(page, /isPriority/);
   assert.match(page, /deleteCandidate/);
@@ -37,6 +42,10 @@ test("personal workspace keeps calendar, priorities, and responsive styling sepa
   assert.match(page, /confirmDelete/);
   assert.match(page, /dayDetailsDate/);
   assert.match(page, /personal-day-details/);
+  assert.match(page, /onClick=\{\(\) => requestDelete\(task\)\}/);
+  assert.match(page, /personal-day-details-delete/);
+  assert.match(page, /personal-day-details-check/);
+  assert.match(page, /toggleTask\(task\)/);
   assert.match(calendar, /category-\$\{getPersonalTaskCategory\(task\)\}/);
   assert.match(editor, /categoryOptions/);
   assert.match(editor, /Category/);
@@ -44,15 +53,19 @@ test("personal workspace keeps calendar, priorities, and responsive styling sepa
   assert.match(styles, /category-homework/);
   assert.match(styles, /category-test/);
   assert.match(styles, /category-extracurricular/);
+  assert.match(styles, /\.personal-day-details-check/);
   assert.match(priority, /No priority tasks yet/);
   assert.match(page, /openCreate\("", true\)/);
   assert.match(editor, /date: task\?\.date \?\? date/);
   assert.match(editor, /PersonalTaskEditor/);
   assert.match(styles, /\.personal-workspace-grid/);
+  assert.match(styles, /grid-template-rows: repeat\(3, minmax\(0, 1fr\)\)/);
   assert.match(styles, /@media \(max-width: 980px\)/);
   assert.match(page, /TestSchedulePage/);
   assert.match(page, /view=test-schedule/);
   assert.match(page, /Test Schedule/);
+  assert.match(page, /ownerId/);
+  assert.match(page, /ownerName/);
   assert.match(schedule, /semesterMonths/);
   assert.match(schedule, /getPersonalTaskCategory\(task\) === "test"/);
   assert.match(schedule, /Add subtask/);
@@ -60,16 +73,43 @@ test("personal workspace keeps calendar, priorities, and responsive styling sepa
   assert.match(schedule, /test-subtask-cancel/);
   assert.match(schedule, /toggleSubtask/);
   assert.match(schedule, /deleteTestSubtask/);
+  assert.match(schedule, /deletePersonalTask/);
+  assert.match(schedule, /delete-test-task/);
+  assert.match(schedule, /Confirm delete/);
   assert.match(subtasks, /loadTestSubtasks/);
+  assert.match(selector, /Choose a calendar/);
+  assert.match(selector, /onSelect/);
+  assert.match(owners, /Bill/);
+  assert.match(owners, /Kevin/);
+  assert.match(owners, /Lan/);
+  assert.match(owners, /Monica/);
+  assert.match(styles, /\.personal-owner-selector-grid/);
 });
 
-test("fan long press has a single two-second secret entry without removing wind controls", () => {
+test("fan long press has a single one-second secret entry without removing wind controls", () => {
   assert.match(hero, /onSecretLongPress/);
-  assert.match(hero, /window\.setTimeout\([\s\S]+?, 2000\)/);
+  assert.match(hero, /window\.setTimeout\([\s\S]+?, 1000\)/);
   assert.match(hero, /onPointerUp/);
   assert.match(hero, /onPointerLeave/);
   assert.match(hero, /onPointerCancel/);
   assert.match(hero, /setFanPressed\(true\)/);
   assert.match(hero, /setFanPressed\(false\)/);
-  assert.match(app, /isPersonalWorkspaceRoute/);
+  assert.match(app, /PersonalCalendarSelector/);
+  assert.match(app, /owner-selector/);
+});
+
+test("Bill calendar requires a password before the owner route is opened", () => {
+  assert.match(selector, /bill-calendar-password/);
+  assert.match(selector, /type="password"/);
+  assert.match(selector, /Bill 日历需要密码/);
+  assert.match(selector, /VITE_BILL_CALENDAR_PASSWORD/);
+});
+
+test("calendar refresh keeps month-based reads for the visible three-week calendar", async () => {
+  const api = await readFile(new URL("./api.ts", root), "utf8");
+  const tasks = await readFile(new URL("./personalTasks.ts", root), "utf8");
+  assert.doesNotMatch(api, /getPersonalTasksInRange/);
+  assert.match(api, /getPersonalTasks\(month\?: string, scope/);
+  assert.match(tasks, /loadCalendarTasks\(month/);
+  assert.match(page, /getMonthKeysForDates\(getThreeWeekDates/);
 });

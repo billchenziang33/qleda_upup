@@ -1,10 +1,11 @@
-import { ArrowLeft, CalendarDays, RefreshCw, X } from "lucide-react";
+import { ArrowLeft, CalendarDays, Check, RefreshCw, Trash2, X } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { PersonalCalendarPlanner } from "./PersonalCalendarPlanner";
 import { PersonalTaskEditor } from "./PersonalTaskEditor";
 import { PriorityTodoPanel } from "./PriorityTodoPanel";
 import { TestSchedulePage } from "./TestSchedulePage";
-import { createPersonalTask, deletePersonalTask, getMonthKey, getPersonalTaskCategory, loadCalendarTasks, loadPriorityTasks, shiftMonth, updatePersonalTask, type PersonalTask, type PersonalTaskDraft, type PersonalTaskCategory } from "./personalTasks";
+import type { PersonalCalendarOwnerId } from "./personalCalendarOwners";
+import { createPersonalTask, deletePersonalTask, getLocalDateKey, getMondayDateKey, getMonthKeysForDates, getPersonalTaskCategory, getThreeWeekDates, loadCalendarTasks, loadPriorityTasks, shiftDateKey, updatePersonalTask, type PersonalTask, type PersonalTaskDraft, type PersonalTaskCategory } from "./personalTasks";
 
 const categoryLabels: Record<PersonalTaskCategory, string> = {
   class: "Class",
@@ -13,9 +14,9 @@ const categoryLabels: Record<PersonalTaskCategory, string> = {
   extracurricular: "Extracurricular"
 };
 
-export function PersonalWorkspacePage({ onExit }: { onExit: () => void }) {
+export function PersonalWorkspacePage({ onExit, ownerId, ownerName }: { onExit: () => void; ownerId: PersonalCalendarOwnerId; ownerName: string }) {
   const isTestScheduleView = new URLSearchParams(window.location.search).get("view") === "test-schedule";
-  const [month, setMonth] = useState(getMonthKey());
+  const [weekStart, setWeekStart] = useState(getMondayDateKey());
   const [calendarTasks, setCalendarTasks] = useState<PersonalTask[]>([]);
   const [priorityTasks, setPriorityTasks] = useState<PersonalTask[]>([]);
   const [isLoading, setIsLoading] = useState(true);
@@ -27,22 +28,27 @@ export function PersonalWorkspacePage({ onExit }: { onExit: () => void }) {
   const [dayDetailsDate, setDayDetailsDate] = useState<string | null>(null);
   const [deleteCandidate, setDeleteCandidate] = useState<PersonalTask | null>(null);
   const [isDeletingTask, setIsDeletingTask] = useState(false);
-
-  const refresh = useCallback(async (nextMonth: string) => {
+  const refresh = useCallback(async (nextWeekStart: string) => {
     setIsLoading(true);
     setError("");
     try {
-      const [nextCalendarTasks, nextPriorityTasks] = await Promise.all([loadCalendarTasks(nextMonth), loadPriorityTasks()]);
-      setCalendarTasks(nextCalendarTasks);
+      const months = getMonthKeysForDates(getThreeWeekDates(nextWeekStart));
+      const [calendarTaskGroups, nextPriorityTasks] = await Promise.all([
+        Promise.all(months.map((month) => loadCalendarTasks(month, ownerId))),
+        loadPriorityTasks(ownerId)
+      ]);
+      setCalendarTasks(calendarTaskGroups.flat());
       setPriorityTasks(nextPriorityTasks);
     } catch {
       setError("Personal tasks could not be loaded. Please try again.");
     } finally {
       setIsLoading(false);
     }
-  }, []);
+  }, [ownerId]);
 
-  useEffect(() => { void refresh(month); }, [month, refresh]);
+  useEffect(() => {
+    void refresh(weekStart);
+  }, [weekStart, refresh]);
 
   function openCreate(date: string, isPriority = false) { setEditingTask(null); setEditorDate(date); setEditorIsPriority(isPriority); setIsEditorOpen(true); }
   function openEdit(task: PersonalTask) { setEditingTask(task); setEditorDate(task.date); setEditorIsPriority(task.isPriority); setIsEditorOpen(true); }
@@ -59,14 +65,14 @@ export function PersonalWorkspacePage({ onExit }: { onExit: () => void }) {
         const setCurrentTasks = editingTask.isPriority ? setPriorityTasks : setCalendarTasks;
         setCurrentTasks((current) => current.map((task) => task.id === optimistic.id ? optimistic : task));
         try {
-          const saved = await updatePersonalTask(editingTask.id, draft);
+          const saved = await updatePersonalTask(editingTask.id, draft, ownerId);
           setCurrentTasks((current) => current.map((task) => task.id === saved.id ? saved : task));
         } catch (saveError) {
           setCurrentTasks(previous);
           throw saveError;
         }
       } else {
-        const saved = await createPersonalTask(draft);
+        const saved = await createPersonalTask(draft, ownerId);
         (saved.isPriority ? setPriorityTasks : setCalendarTasks)((current) => [...current, saved]);
       }
       closeEditor();
@@ -83,7 +89,7 @@ export function PersonalWorkspacePage({ onExit }: { onExit: () => void }) {
     const optimistic = { ...task, completed: !task.completed, updatedAt: new Date().toISOString() };
     setCurrentTasks((current) => current.map((item) => item.id === task.id ? optimistic : item));
     try {
-      const saved = await updatePersonalTask(task.id, { completed: optimistic.completed });
+      const saved = await updatePersonalTask(task.id, { completed: optimistic.completed }, ownerId);
       setCurrentTasks((current) => current.map((item) => item.id === saved.id ? saved : item));
     } catch {
       setCurrentTasks(previous);
@@ -103,7 +109,7 @@ export function PersonalWorkspacePage({ onExit }: { onExit: () => void }) {
     setIsDeletingTask(true);
     setCurrentTasks((current) => current.filter((item) => item.id !== task.id));
     try {
-      await deletePersonalTask(task.id);
+      await deletePersonalTask(task.id, ownerId);
       setDeleteCandidate(null);
     } catch {
       setCurrentTasks(previous);
@@ -113,13 +119,13 @@ export function PersonalWorkspacePage({ onExit }: { onExit: () => void }) {
     }
   }
 
-  if (isTestScheduleView) return <TestSchedulePage onBack={() => { window.location.href = "?personal=1"; }} />;
+  if (isTestScheduleView) return <TestSchedulePage ownerId={ownerId} ownerName={ownerName} onBack={() => { window.location.href = `?personal=1&owner=${ownerId}`; }} />;
 
   return <main className="personal-workspace-shell">
     <header className="personal-workspace-header">
       <button type="button" className="portal-return-button" onClick={onExit}><ArrowLeft size={16} />Back to dashboard</button>
-      <div className="personal-workspace-title-group"><div><span>Private QLEDA Workspace</span><h1>Personal workspace</h1></div><button type="button" className="personal-test-schedule-button" onClick={() => { window.location.href = "?personal=1&view=test-schedule" }}>Test Schedule</button></div>
-      <button type="button" className="personal-refresh-button" onClick={() => void refresh(month)} disabled={isLoading} aria-label="点击以刷新 Task" title="点击以刷新 Task">
+      <div className="personal-workspace-title-group"><div><span>{ownerName} · Private QLEDA Workspace</span><h1>Personal workspace</h1></div><button type="button" className="personal-test-schedule-button" onClick={() => { window.location.href = `?personal=1&owner=${ownerId}&view=test-schedule`; }}>Test Schedule</button></div>
+      <button type="button" className="personal-refresh-button" onClick={() => void refresh(weekStart)} disabled={isLoading} aria-label="点击以刷新 Task" title="点击以刷新 Task">
         <span>点击以刷新 Task</span>
         <CalendarDays size={24} />
         {isLoading ? <RefreshCw className="personal-refresh-spinner" size={14} aria-hidden="true" /> : null}
@@ -127,7 +133,7 @@ export function PersonalWorkspacePage({ onExit }: { onExit: () => void }) {
     </header>
     {error ? <p className="personal-workspace-error">{error}</p> : null}
     <div className="personal-workspace-grid">
-      <PersonalCalendarPlanner month={month} tasks={calendarTasks} onCreateForDate={openCreate} onViewDate={setDayDetailsDate} onEditTask={openEdit} onDeleteTask={requestDelete} onMonthChange={(direction) => setMonth(direction === "today" ? getMonthKey() : shiftMonth(month, direction))} />
+      <PersonalCalendarPlanner weekStart={weekStart} tasks={calendarTasks} onCreateForDate={openCreate} onViewDate={setDayDetailsDate} onEditTask={openEdit} onDeleteTask={requestDelete} onWeekChange={(direction) => setWeekStart(direction === "today" ? getMondayDateKey(getLocalDateKey()) : shiftDateKey(weekStart, direction * 7))} />
       <PriorityTodoPanel tasks={priorityTasks} onToggle={(task) => void toggleTask(task)} onEdit={openEdit} onDelete={requestDelete} onCreateTask={() => openCreate("", true)} />
     </div>
     {isLoading ? <p className="personal-workspace-loading">Loading personal tasks...</p> : null}
@@ -139,8 +145,8 @@ export function PersonalWorkspacePage({ onExit }: { onExit: () => void }) {
           <button type="button" className="icon-button" onClick={() => setDayDetailsDate(null)} aria-label="Close day details"><X size={18} /></button>
         </div>
         {calendarTasks.filter((task) => task.date === dayDetailsDate && !task.isPriority).length === 0 ? <p className="personal-day-details-empty">这一天没有日历任务。</p> : <div className="personal-day-details-list">
-          {calendarTasks.filter((task) => task.date === dayDetailsDate && !task.isPriority).map((task) => <article key={task.id} className={`personal-day-details-item category-${getPersonalTaskCategory(task)}`}>
-            <div className="personal-day-details-item-heading"><div><h3>{task.title}</h3><span>{categoryLabels[getPersonalTaskCategory(task)]} · {task.completed ? "Completed" : "Pending"} · {task.priority}</span></div><button type="button" className="ghost-action" onClick={() => { setDayDetailsDate(null); openEdit(task); }}>Edit</button></div>
+          {calendarTasks.filter((task) => task.date === dayDetailsDate && !task.isPriority).map((task) => <article key={task.id} className={`personal-day-details-item category-${getPersonalTaskCategory(task)}${task.completed ? " is-complete" : ""}`}>
+                <div className="personal-day-details-item-heading"><div><h3>{task.title}</h3><span>{categoryLabels[getPersonalTaskCategory(task)]} · {task.completed ? "Completed" : "Pending"} · {task.priority}</span></div><div className="personal-day-details-item-actions"><button type="button" className={`personal-day-details-check${task.completed ? " is-complete" : ""}`} onClick={() => void toggleTask(task)} aria-label={`${task.completed ? "Mark incomplete" : "Mark complete"}: ${task.title}`} title={task.completed ? "Mark incomplete" : "Mark complete"}>{task.completed ? <Check size={15} aria-hidden="true" /> : null}</button><button type="button" className="ghost-action" onClick={() => { setDayDetailsDate(null); openEdit(task); }}>Edit</button><button type="button" className="personal-day-details-delete" onClick={() => requestDelete(task)} aria-label={`Delete ${task.title}`} title="Delete task"><Trash2 size={15} aria-hidden="true" /></button></div></div>
             <p>{task.description || "No additional description."}</p>
           </article>)}
         </div>}

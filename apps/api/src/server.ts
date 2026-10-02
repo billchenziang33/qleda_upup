@@ -161,10 +161,14 @@ const uploadDirectory = fileURLToPath(new URL("../data/uploads", import.meta.url
 const exportDirectory = fileURLToPath(new URL("../data/exports", import.meta.url));
 const oldCompletedTaskRetentionDays = 2;
 const oldCompletedTaskCleanupIntervalMs = 12 * 60 * 60 * 1000;
-const personalWorkspaceOwnerId = "personal_workspace_owner_v1";
+const defaultPersonalCalendarOwnerId = "bill";
+const personalCalendarOwnerIdSchema = z.enum(["bill", "kevin", "lan", "monica"]);
 const dashboardResponseCacheTtlMs = 15 * 1000;
+const dashboardMaintenanceIntervalMs = 60 * 1000;
 let oldCompletedTaskCleanupAt = 0;
 let oldCompletedTaskCleanupPromise: Promise<void> | null = null;
+let dashboardMaintenanceAt = 0;
+let dashboardMaintenancePromise: Promise<void> | null = null;
 let dashboardResponseCache: { expiresAt: number; payload: unknown } | null = null;
 
 const allowedOrigins = (process.env.WEB_ORIGIN ?? "http://localhost:5173")
@@ -301,7 +305,8 @@ const dailyCheckTaskNoteSchema = z.object({
 const personalTaskDateSchema = z.string().regex(/^\d{4}-\d{2}-\d{2}$/).or(z.literal(""));
 const personalTaskMonthQuerySchema = z.object({
   month: z.string().regex(/^\d{4}-\d{2}$/).optional(),
-  scope: z.enum(["calendar", "priority"]).default("calendar")
+  scope: z.enum(["calendar", "priority"]).default("calendar"),
+  owner: personalCalendarOwnerIdSchema.default(defaultPersonalCalendarOwnerId)
 }).superRefine((value, context) => {
   if (value.scope === "calendar" && !value.month) {
     context.addIssue({ code: z.ZodIssueCode.custom, path: ["month"], message: "month is required for calendar tasks" });
@@ -313,7 +318,8 @@ const personalTaskCreateSchema = z.object({
   date: personalTaskDateSchema,
   priority: z.enum(["high", "medium", "low"]).default("medium"),
   category: z.enum(["class", "homework", "test", "extracurricular"]).default("homework"),
-  isPriority: z.boolean().default(false)
+  isPriority: z.boolean().default(false),
+  owner: personalCalendarOwnerIdSchema.default(defaultPersonalCalendarOwnerId)
 }).superRefine((value, context) => {
   if (!value.isPriority && !value.date) {
     context.addIssue({ code: z.ZodIssueCode.custom, path: ["date"], message: "calendar tasks require a date" });
@@ -328,10 +334,15 @@ const personalTaskUpdateSchema = z.object({
   isPriority: z.boolean().optional(),
   completed: z.boolean().optional()
 });
-const personalTestSubtaskQuerySchema = z.object({ testTaskId: z.string().trim().min(1).max(80) });
+const personalOwnerQuerySchema = z.object({ owner: personalCalendarOwnerIdSchema.default(defaultPersonalCalendarOwnerId) });
+const personalTestSubtaskQuerySchema = z.object({
+  testTaskId: z.string().trim().min(1).max(80),
+  owner: personalCalendarOwnerIdSchema.default(defaultPersonalCalendarOwnerId)
+});
 const personalTestSubtaskCreateSchema = z.object({
   testTaskId: z.string().trim().min(1).max(80),
-  title: z.string().trim().min(1).max(255)
+  title: z.string().trim().min(1).max(255),
+  owner: personalCalendarOwnerIdSchema.default(defaultPersonalCalendarOwnerId)
 });
 const personalTestSubtaskUpdateSchema = z.object({
   title: z.string().trim().min(1).max(255).optional(),
@@ -490,14 +501,10 @@ async function markTasksWithTaskEvidenceCompleted() {
            SELECT 1
            FROM task_files
            WHERE task_files.taskId = tasks.id
-             AND task_files.uploaderRole = 'student'
-         )
-         OR EXISTS (
-           SELECT 1
-           FROM task_files
-           WHERE task_files.taskId = tasks.id
-             AND task_files.uploaderRole = 'assistant'
-             AND task_files.fileType LIKE 'image/%'
+             AND (
+               task_files.uploaderRole = 'student'
+               OR (task_files.uploaderRole = 'assistant' AND task_files.fileType LIKE 'image/%')
+             )
          )
        )`,
     [now()]
@@ -516,7 +523,10 @@ async function cleanupOldCompletedTasks() {
       "SELECT id FROM tasks WHERE status = 'completed' AND dueDate <> '' AND dueDate < ?",
       [cutoffDate]
     );
-    if (!expiredTasks.length) return;
+    if (!expiredTasks.length) {
+      cleanupSucceeded = true;
+      return;
+    }
 
     const taskIds = expiredTasks.map((task) => task.id);
     const [taskFiles, parentExports] = await Promise.all([
@@ -576,6 +586,23 @@ async function cleanupOldCompletedTasks() {
     });
 
   return oldCompletedTaskCleanupPromise;
+}
+
+function scheduleDashboardMaintenance() {
+  const startedAt = Date.now();
+  if (dashboardMaintenancePromise || startedAt - dashboardMaintenanceAt < dashboardMaintenanceIntervalMs) return;
+
+  dashboardMaintenanceAt = startedAt;
+  dashboardMaintenancePromise = (async () => {
+    await cleanupOldCompletedTasks();
+    await markTasksWithTaskEvidenceCompleted();
+  })()
+    .catch((error) => {
+      console.error("Failed to run dashboard maintenance", error);
+    })
+    .finally(() => {
+      dashboardMaintenancePromise = null;
+    });
 }
 
 function normalizeUploadedFileName(value: string | undefined | null, fallback = "file") {
@@ -649,10 +676,10 @@ function mapPersonalTestSubtask(subtask: PersonalTestSubtaskRow) {
   return { ...mapped, completed: Boolean(subtask.completed) };
 }
 
-async function getOwnedTestTask(testTaskId: string) {
+async function getOwnedTestTask(testTaskId: string, ownerId: string) {
   const task = await get<Pick<PersonalTaskRow, "id" | "ownerId" | "title" | "category" | "isPriority">>(
     "SELECT id, ownerId, title, category, isPriority FROM personal_tasks WHERE id = ? AND ownerId = ?",
-    [testTaskId, personalWorkspaceOwnerId]
+    [testTaskId, ownerId]
   );
   if (!task || Boolean(task.isPriority) || getPersonalTaskEffectiveCategory(task) !== "test") return null;
   return task;
@@ -863,35 +890,7 @@ function pdfSafeText(value: string | null | undefined, fallback = "-") {
 }
 
 async function readDashboardVersion() {
-  const [users, students, tasks, taskFiles, sharedFiles, printJobs, auditLogs, dailyCheckEntries, dailyCheckTaskNotes] = await Promise.all([
-    get<{ count: number; marker: string | null }>("SELECT COUNT(*) AS count, MAX(createdAt) AS marker FROM users WHERE role <> 'archived_teacher'"),
-    get<{ count: number; marker: string | null }>(
-      `SELECT COUNT(*) AS count, MAX(students.updatedAt) AS marker
-       FROM students
-       INNER JOIN users ON users.id = students.teacherId AND users.role = 'teacher'`
-    ),
-    get<{ count: number; marker: string | null }>("SELECT COUNT(*) AS count, MAX(updatedAt) AS marker FROM tasks"),
-    readDashboardVersionMarker().then((marker) => ({ count: 1, marker })),
-    get<{ count: number; marker: string | null }>("SELECT COUNT(*) AS count, MAX(createdAt) AS marker FROM shared_files"),
-    get<{ count: number; marker: string | null }>("SELECT COUNT(*) AS count, MAX(updatedAt) AS marker FROM print_jobs"),
-    get<{ count: number; marker: string | null }>("SELECT COUNT(*) AS count, MAX(createdAt) AS marker FROM audit_logs"),
-    get<{ count: number; marker: string | null }>("SELECT COUNT(*) AS count, MAX(updatedAt) AS marker FROM daily_check_entries"),
-    get<{ count: number; marker: string | null }>("SELECT COUNT(*) AS count, MAX(updatedAt) AS marker FROM daily_check_task_notes")
-  ]);
-
-  return [
-    users,
-    students,
-    tasks,
-    taskFiles,
-    sharedFiles,
-    printJobs,
-    auditLogs,
-    dailyCheckEntries,
-    dailyCheckTaskNotes
-  ]
-    .map((part) => `${part?.count ?? 0}:${part?.marker ?? ""}`)
-    .join("|");
+  return readDashboardVersionMarker();
 }
 
 async function imageDataUriFromTaskFile(file: TaskFileRow) {
@@ -1393,9 +1392,9 @@ app.get("/api/dashboard/version", async (_req, res, next) => {
 
 app.get("/api/personal-tasks", async (req, res, next) => {
   try {
-    const { month, scope } = personalTaskMonthQuerySchema.parse(req.query);
+    const { month, scope, owner } = personalTaskMonthQuerySchema.parse(req.query);
     const where = scope === "priority" ? "isPriority = 1" : "isPriority = 0 AND date LIKE ?";
-    const params = scope === "priority" ? [personalWorkspaceOwnerId] : [personalWorkspaceOwnerId, `${month}%`];
+    const params = scope === "priority" ? [owner] : [owner, `${month}%`];
     const tasks = await all<PersonalTaskRow>(
       `SELECT id, ownerId, title, description, date, priority, category, isPriority, completed, createdAt, updatedAt
        FROM personal_tasks
@@ -1417,12 +1416,12 @@ app.post("/api/personal-tasks", async (req, res, next) => {
     await run(
       `INSERT INTO personal_tasks (id, ownerId, title, description, date, priority, category, isPriority, completed, createdAt, updatedAt)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
-      [id, personalWorkspaceOwnerId, payload.title, payload.description, payload.date, payload.priority, payload.category, payload.isPriority ? 1 : 0, timestamp, timestamp]
+      [id, payload.owner, payload.title, payload.description, payload.date, payload.priority, payload.category, payload.isPriority ? 1 : 0, timestamp, timestamp]
     );
     await touchDashboardVersion(timestamp);
     const saved = await get<PersonalTaskRow>(
       "SELECT id, ownerId, title, description, date, priority, category, isPriority, completed, createdAt, updatedAt FROM personal_tasks WHERE id = ? AND ownerId = ?",
-      [id, personalWorkspaceOwnerId]
+      [id, payload.owner]
     );
     res.status(201).json(saved ? mapPersonalTask(saved) : null);
   } catch (error) {
@@ -1433,10 +1432,11 @@ app.post("/api/personal-tasks", async (req, res, next) => {
 app.patch("/api/personal-tasks/:taskId", async (req, res, next) => {
   try {
     const payload = personalTaskUpdateSchema.parse(req.body);
+    const { owner } = personalOwnerQuerySchema.parse(req.query);
     const taskId = String(req.params.taskId);
     const existing = await get<PersonalTaskRow>(
       "SELECT id, ownerId, title, description, date, priority, category, isPriority, completed, createdAt, updatedAt FROM personal_tasks WHERE id = ? AND ownerId = ?",
-      [taskId, personalWorkspaceOwnerId]
+      [taskId, owner]
     );
     if (!existing) {
       res.status(404).json({ message: "Personal task not found" });
@@ -1462,13 +1462,13 @@ app.patch("/api/personal-tasks/:taskId", async (req, res, next) => {
         payload.completed === undefined ? Number(existing.completed) : payload.completed ? 1 : 0,
         timestamp,
         taskId,
-        personalWorkspaceOwnerId
+        owner
       ]
     );
     await touchDashboardVersion(timestamp);
     const saved = await get<PersonalTaskRow>(
       "SELECT id, ownerId, title, description, date, priority, category, isPriority, completed, createdAt, updatedAt FROM personal_tasks WHERE id = ? AND ownerId = ?",
-      [taskId, personalWorkspaceOwnerId]
+      [taskId, owner]
     );
     res.json(saved ? mapPersonalTask(saved) : null);
   } catch (error) {
@@ -1478,8 +1478,8 @@ app.patch("/api/personal-tasks/:taskId", async (req, res, next) => {
 
 app.get("/api/personal-test-subtasks", async (req, res, next) => {
   try {
-    const { testTaskId } = personalTestSubtaskQuerySchema.parse(req.query);
-    if (!await getOwnedTestTask(testTaskId)) {
+    const { testTaskId, owner } = personalTestSubtaskQuerySchema.parse(req.query);
+    if (!await getOwnedTestTask(testTaskId, owner)) {
       res.status(404).json({ message: "Test task not found" });
       return;
     }
@@ -1488,7 +1488,7 @@ app.get("/api/personal-test-subtasks", async (req, res, next) => {
        FROM personal_test_subtasks
        WHERE ownerId = ? AND testTaskId = ?
        ORDER BY completed ASC, createdAt ASC`,
-      [personalWorkspaceOwnerId, testTaskId]
+      [owner, testTaskId]
     );
     res.json(subtasks.map(mapPersonalTestSubtask));
   } catch (error) {
@@ -1499,7 +1499,7 @@ app.get("/api/personal-test-subtasks", async (req, res, next) => {
 app.post("/api/personal-test-subtasks", async (req, res, next) => {
   try {
     const payload = personalTestSubtaskCreateSchema.parse(req.body);
-    if (!await getOwnedTestTask(payload.testTaskId)) {
+    if (!await getOwnedTestTask(payload.testTaskId, payload.owner)) {
       res.status(404).json({ message: "Test task not found" });
       return;
     }
@@ -1508,12 +1508,12 @@ app.post("/api/personal-test-subtasks", async (req, res, next) => {
     await run(
       `INSERT INTO personal_test_subtasks (id, ownerId, testTaskId, title, completed, createdAt, updatedAt)
        VALUES (?, ?, ?, ?, 0, ?, ?)`,
-      [id, personalWorkspaceOwnerId, payload.testTaskId, payload.title, timestamp, timestamp]
+      [id, payload.owner, payload.testTaskId, payload.title, timestamp, timestamp]
     );
     await touchDashboardVersion(timestamp);
     const saved = await get<PersonalTestSubtaskRow>(
       "SELECT id, ownerId, testTaskId, title, completed, createdAt, updatedAt FROM personal_test_subtasks WHERE id = ? AND ownerId = ?",
-      [id, personalWorkspaceOwnerId]
+      [id, payload.owner]
     );
     res.status(201).json(saved ? mapPersonalTestSubtask(saved) : null);
   } catch (error) {
@@ -1524,12 +1524,13 @@ app.post("/api/personal-test-subtasks", async (req, res, next) => {
 app.patch("/api/personal-test-subtasks/:subtaskId", async (req, res, next) => {
   try {
     const payload = personalTestSubtaskUpdateSchema.parse(req.body);
+    const { owner } = personalOwnerQuerySchema.parse(req.query);
     const subtaskId = String(req.params.subtaskId);
     const existing = await get<PersonalTestSubtaskRow>(
       "SELECT id, ownerId, testTaskId, title, completed, createdAt, updatedAt FROM personal_test_subtasks WHERE id = ? AND ownerId = ?",
-      [subtaskId, personalWorkspaceOwnerId]
+      [subtaskId, owner]
     );
-    if (!existing || !await getOwnedTestTask(existing.testTaskId)) {
+    if (!existing || !await getOwnedTestTask(existing.testTaskId, owner)) {
       res.status(404).json({ message: "Test subtask not found" });
       return;
     }
@@ -1538,12 +1539,12 @@ app.patch("/api/personal-test-subtasks/:subtaskId", async (req, res, next) => {
       `UPDATE personal_test_subtasks
        SET title = ?, completed = ?, updatedAt = ?
        WHERE id = ? AND ownerId = ?`,
-      [payload.title ?? existing.title, payload.completed === undefined ? Number(existing.completed) : payload.completed ? 1 : 0, timestamp, subtaskId, personalWorkspaceOwnerId]
+      [payload.title ?? existing.title, payload.completed === undefined ? Number(existing.completed) : payload.completed ? 1 : 0, timestamp, subtaskId, owner]
     );
     await touchDashboardVersion(timestamp);
     const saved = await get<PersonalTestSubtaskRow>(
       "SELECT id, ownerId, testTaskId, title, completed, createdAt, updatedAt FROM personal_test_subtasks WHERE id = ? AND ownerId = ?",
-      [subtaskId, personalWorkspaceOwnerId]
+      [subtaskId, owner]
     );
     res.json(saved ? mapPersonalTestSubtask(saved) : null);
   } catch (error) {
@@ -1553,16 +1554,17 @@ app.patch("/api/personal-test-subtasks/:subtaskId", async (req, res, next) => {
 
 app.delete("/api/personal-test-subtasks/:subtaskId", async (req, res, next) => {
   try {
+    const { owner } = personalOwnerQuerySchema.parse(req.query);
     const subtaskId = String(req.params.subtaskId);
     const existing = await get<PersonalTestSubtaskRow>(
       "SELECT id, ownerId, testTaskId, title, completed, createdAt, updatedAt FROM personal_test_subtasks WHERE id = ? AND ownerId = ?",
-      [subtaskId, personalWorkspaceOwnerId]
+      [subtaskId, owner]
     );
-    if (!existing || !await getOwnedTestTask(existing.testTaskId)) {
+    if (!existing || !await getOwnedTestTask(existing.testTaskId, owner)) {
       res.status(404).json({ message: "Test subtask not found" });
       return;
     }
-    await run("DELETE FROM personal_test_subtasks WHERE id = ? AND ownerId = ?", [subtaskId, personalWorkspaceOwnerId]);
+    await run("DELETE FROM personal_test_subtasks WHERE id = ? AND ownerId = ?", [subtaskId, owner]);
     await touchDashboardVersion(now());
     res.status(204).send();
   } catch (error) {
@@ -1572,10 +1574,11 @@ app.delete("/api/personal-test-subtasks/:subtaskId", async (req, res, next) => {
 
 app.delete("/api/personal-tasks/:taskId", async (req, res, next) => {
   try {
+    const { owner } = personalOwnerQuerySchema.parse(req.query);
     const taskId = String(req.params.taskId);
     const existing = await get<Pick<PersonalTaskRow, "id">>(
       "SELECT id FROM personal_tasks WHERE id = ? AND ownerId = ?",
-      [taskId, personalWorkspaceOwnerId]
+      [taskId, owner]
     );
     if (!existing) {
       res.status(404).json({ message: "Personal task not found" });
@@ -1583,7 +1586,7 @@ app.delete("/api/personal-tasks/:taskId", async (req, res, next) => {
     }
 
     const timestamp = now();
-    await run("DELETE FROM personal_tasks WHERE id = ? AND ownerId = ?", [taskId, personalWorkspaceOwnerId]);
+    await run("DELETE FROM personal_tasks WHERE id = ? AND ownerId = ?", [taskId, owner]);
     await touchDashboardVersion(timestamp);
     res.status(204).send();
   } catch (error) {
@@ -1593,9 +1596,8 @@ app.delete("/api/personal-tasks/:taskId", async (req, res, next) => {
 
 app.get("/api/dashboard", async (_req, res, next) => {
   try {
-    await cleanupOldCompletedTasks();
-    await markTasksWithTaskEvidenceCompleted();
     if (dashboardResponseCache && dashboardResponseCache.expiresAt > Date.now()) {
+      res.once("finish", scheduleDashboardMaintenance);
       res.json(dashboardResponseCache.payload);
       return;
     }
@@ -1668,6 +1670,7 @@ app.get("/api/dashboard", async (_req, res, next) => {
       expiresAt: Date.now() + dashboardResponseCacheTtlMs,
       payload
     };
+    res.once("finish", scheduleDashboardMaintenance);
     res.json(payload);
   } catch (error) {
     next(error);

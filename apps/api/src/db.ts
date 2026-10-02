@@ -14,8 +14,10 @@ const useMysql = Boolean(process.env.MYSQL_HOST || process.env.DATABASE_URL?.sta
 
 let sqlRuntime: SqlJsStatic | null = null;
 let sqliteDatabase: Database | null = null;
+let sqliteDatabasePromise: Promise<Database> | null = null;
 let mysqlPool: Pool | null = null;
 let schemaReady = false;
+let schemaReadyPromise: Promise<void> | null = null;
 
 async function loadRuntime() {
   if (!sqlRuntime) {
@@ -244,6 +246,8 @@ function sqliteMigrations(db: Database) {
   ensureSqliteColumn(db, "shared_files", "fileSize", "INTEGER");
   ensureSqliteColumn(db, "personal_tasks", "isPriority", "INTEGER NOT NULL DEFAULT 0");
   ensureSqliteColumn(db, "personal_tasks", "category", "TEXT");
+  db.run("UPDATE personal_tasks SET ownerId = ? WHERE ownerId = ?", ["bill", "personal_workspace_owner_v1"]);
+  db.run("UPDATE personal_test_subtasks SET ownerId = ? WHERE ownerId = ?", ["bill", "personal_workspace_owner_v1"]);
 }
 
 const mysqlStatements = [
@@ -442,6 +446,8 @@ async function mysqlMigrations(pool: Pool) {
   await ensureMysqlColumn(pool, "shared_files", "fileSize", "BIGINT");
   await ensureMysqlColumn(pool, "personal_tasks", "isPriority", "TINYINT NOT NULL DEFAULT 0");
   await ensureMysqlColumn(pool, "personal_tasks", "category", "VARCHAR(30) NULL");
+  await pool.execute("UPDATE personal_tasks SET ownerId = ? WHERE ownerId = ?", ["bill", "personal_workspace_owner_v1"]);
+  await pool.execute("UPDATE personal_test_subtasks SET ownerId = ? WHERE ownerId = ?", ["bill", "personal_workspace_owner_v1"]);
   await ensureMysqlIndex(pool, "tasks", "idx_tasks_status_due", "status, dueDate");
   await ensureMysqlIndex(pool, "task_files", "idx_task_files_task_role_type", "taskId, uploaderRole, fileType");
   await ensureMysqlIndex(pool, "audit_logs", "idx_audit_logs_entity", "entityType, entityId");
@@ -502,19 +508,28 @@ async function seedIfEmpty(query: (sql: string, params?: RowValue[]) => Promise<
 async function getSqliteDatabase() {
   if (sqliteDatabase) return sqliteDatabase;
 
-  const SQL = await loadRuntime();
-  sqliteDatabase = existsSync(databasePath) ? new SQL.Database(readFileSync(databasePath)) : new SQL.Database();
-  sqliteDatabase.run("PRAGMA foreign_keys = ON;");
-  sqliteSchema(sqliteDatabase);
-  sqliteMigrations(sqliteDatabase);
-  await seedIfEmpty(
-    async (sql, params = []) => mapSqliteRows(sqliteDatabase!.exec(sql, params)),
-    async (sql, params = []) => {
-      sqliteDatabase!.run(sql, params);
-    }
-  );
-  saveSqliteDatabase();
-  return sqliteDatabase;
+  if (!sqliteDatabasePromise) {
+    sqliteDatabasePromise = (async () => {
+      const SQL = await loadRuntime();
+      sqliteDatabase = existsSync(databasePath) ? new SQL.Database(readFileSync(databasePath)) : new SQL.Database();
+      sqliteDatabase.run("PRAGMA foreign_keys = ON;");
+      sqliteSchema(sqliteDatabase);
+      sqliteMigrations(sqliteDatabase);
+      await seedIfEmpty(
+        async (sql, params = []) => mapSqliteRows(sqliteDatabase!.exec(sql, params)),
+        async (sql, params = []) => {
+          sqliteDatabase!.run(sql, params);
+        }
+      );
+      saveSqliteDatabase();
+      return sqliteDatabase;
+    })().catch((error) => {
+      sqliteDatabasePromise = null;
+      throw error;
+    });
+  }
+
+  return sqliteDatabasePromise;
 }
 
 async function getMysqlPool() {
@@ -534,20 +549,28 @@ async function getMysqlPool() {
       });
 
   if (!schemaReady) {
-    for (const statement of mysqlStatements) {
-      await mysqlPool.execute(statement);
+    if (!schemaReadyPromise) {
+      schemaReadyPromise = (async () => {
+        for (const statement of mysqlStatements) {
+          await mysqlPool!.execute(statement);
+        }
+        await mysqlMigrations(mysqlPool!);
+        await seedIfEmpty(
+          async (sql, params = []) => {
+            const [rows] = await mysqlPool!.execute<RowDataPacket[]>(sql, params);
+            return rows;
+          },
+          async (sql, params = []) => {
+            await mysqlPool!.execute(sql, params);
+          }
+        );
+        schemaReady = true;
+      })().catch((error) => {
+        schemaReadyPromise = null;
+        throw error;
+      });
     }
-    await mysqlMigrations(mysqlPool);
-    await seedIfEmpty(
-      async (sql, params = []) => {
-        const [rows] = await mysqlPool!.execute<RowDataPacket[]>(sql, params);
-        return rows;
-      },
-      async (sql, params = []) => {
-        await mysqlPool!.execute(sql, params);
-      }
-    );
-    schemaReady = true;
+    await schemaReadyPromise;
   }
 
   return mysqlPool;

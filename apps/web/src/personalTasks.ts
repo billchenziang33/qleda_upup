@@ -4,6 +4,7 @@ import {
   getPersonalTasks,
   updatePersonalTask as updatePersonalTaskRequest
 } from "./api";
+import type { PersonalCalendarOwnerId } from "./personalCalendarOwners";
 
 export type PersonalTaskPriority = "high" | "medium" | "low";
 export type PersonalTaskCategory = "class" | "homework" | "test" | "extracurricular";
@@ -66,6 +67,32 @@ export function getMonthGrid(month: string) {
   });
 }
 
+export function shiftDateKey(dateKey: string, days: number) {
+  const date = new Date(`${dateKey}T00:00:00`);
+  date.setDate(date.getDate() + days);
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+}
+
+export function getMondayDateKey(dateKey = getLocalDateKey()) {
+  const date = new Date(`${dateKey}T00:00:00`);
+  date.setDate(date.getDate() - ((date.getDay() + 6) % 7));
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+}
+
+export function getThreeWeekDates(weekStart: string) {
+  return Array.from({ length: 21 }, (_, index) => shiftDateKey(weekStart, index - 7));
+}
+
+export function getMonthKeysForDates(dates: string[]) {
+  return [...new Set(dates.map((date) => date.slice(0, 7)))];
+}
+
+export function getThreeWeekLabel(weekStart: string) {
+  const dates = getThreeWeekDates(weekStart);
+  const format = new Intl.DateTimeFormat("zh-CN", { year: "numeric", month: "numeric", day: "numeric" });
+  return `${format.format(new Date(`${dates[0]}T00:00:00`))} - ${format.format(new Date(`${dates[dates.length - 1]}T00:00:00`))}`;
+}
+
 export function sortPersonalTasks(tasks: PersonalTask[]) {
   return [...tasks].sort((left, right) => {
     if (left.completed !== right.completed) return left.completed ? 1 : -1;
@@ -86,22 +113,22 @@ export function getPersonalTaskCategory(task: Pick<PersonalTask, "title" | "cate
   return "homework";
 }
 
-export function loadCalendarTasks(month: string) {
-  return getPersonalTasks(month, "calendar");
+export function loadCalendarTasks(month: string, ownerId: PersonalCalendarOwnerId = "bill") {
+  return getPersonalTasks(month, "calendar", ownerId);
 }
 
-export function loadPriorityTasks() {
-  return getPersonalTasks(undefined, "priority");
+export function loadPriorityTasks(ownerId: PersonalCalendarOwnerId = "bill", signal?: AbortSignal) {
+  return getPersonalTasks(undefined, "priority", ownerId, signal);
 }
 
-export function createPersonalTask(input: PersonalTaskDraft) {
-  return createPersonalTaskRequest(input);
+export function createPersonalTask(input: PersonalTaskDraft, ownerId: PersonalCalendarOwnerId = "bill") {
+  return createPersonalTaskRequest(input, ownerId);
 }
 
-export function updatePersonalTask(taskId: string, input: Partial<PersonalTaskDraft> & { completed?: boolean }) {
-  return updatePersonalTaskRequest(taskId, input);
+export function updatePersonalTask(taskId: string, input: Partial<PersonalTaskDraft> & { completed?: boolean }, ownerId: PersonalCalendarOwnerId = "bill") {
+  return updatePersonalTaskRequest(taskId, input, ownerId);
 }
 
-export function deletePersonalTask(taskId: string) {
-  return deletePersonalTaskRequest(taskId);
+export function deletePersonalTask(taskId: string, ownerId: PersonalCalendarOwnerId = "bill") {
+  return deletePersonalTaskRequest(taskId, ownerId);
 }

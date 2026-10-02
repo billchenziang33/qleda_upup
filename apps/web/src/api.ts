@@ -14,6 +14,7 @@ import type {
   TaskStatus
 } from "./types";
 import type { PersonalTask, PersonalTaskDraft, PersonalTestSubtask } from "./personalTasks";
+import type { PersonalCalendarOwnerId } from "./personalCalendarOwners";
 
 const cloudBaseRunApiUrl = "https://qleda-api-263206-10-1437709388.sh.run.tcloudbase.com";
 
@@ -55,40 +56,45 @@ export function getDashboardVersion() {
   return request<DashboardVersion>("/api/dashboard/version");
 }
 
-export function getPersonalTasks(month?: string, scope: "calendar" | "priority" = "calendar") {
+export function getPersonalTasks(month?: string, scope: "calendar" | "priority" = "calendar", ownerId: PersonalCalendarOwnerId = "bill", signal?: AbortSignal) {
   const query = new URLSearchParams({ scope });
   if (month) query.set("month", month);
-  return request<PersonalTask[]>(`/api/personal-tasks?${query.toString()}`);
+  query.set("owner", ownerId);
+  return request<PersonalTask[]>(`/api/personal-tasks?${query.toString()}`, { signal });
 }
 
-export function createPersonalTask(input: PersonalTaskDraft) {
-  return request<PersonalTask>("/api/personal-tasks", { method: "POST", body: JSON.stringify(input) });
+export function createPersonalTask(input: PersonalTaskDraft, ownerId: PersonalCalendarOwnerId = "bill") {
+  return request<PersonalTask>("/api/personal-tasks", { method: "POST", body: JSON.stringify({ ...input, owner: ownerId }) });
 }
 
-export function updatePersonalTask(taskId: string, input: Partial<PersonalTaskDraft> & { completed?: boolean }) {
-  return request<PersonalTask>(`/api/personal-tasks/${taskId}`, { method: "PATCH", body: JSON.stringify(input) });
+export function updatePersonalTask(taskId: string, input: Partial<PersonalTaskDraft> & { completed?: boolean }, ownerId: PersonalCalendarOwnerId = "bill") {
+  const query = new URLSearchParams({ owner: ownerId });
+  return request<PersonalTask>(`/api/personal-tasks/${taskId}?${query.toString()}`, { method: "PATCH", body: JSON.stringify(input) });
 }
 
-export async function deletePersonalTask(taskId: string) {
-  const response = await fetch(`${apiBaseUrl}/api/personal-tasks/${taskId}`, { method: "DELETE" });
+export async function deletePersonalTask(taskId: string, ownerId: PersonalCalendarOwnerId = "bill") {
+  const query = new URLSearchParams({ owner: ownerId });
+  const response = await fetch(`${apiBaseUrl}/api/personal-tasks/${taskId}?${query.toString()}`, { method: "DELETE" });
   if (!response.ok) throw new Error(`Request failed: ${response.status}`);
 }
 
-export function getPersonalTestSubtasks(testTaskId: string) {
-  const query = new URLSearchParams({ testTaskId });
+export function getPersonalTestSubtasks(testTaskId: string, ownerId: PersonalCalendarOwnerId = "bill") {
+  const query = new URLSearchParams({ testTaskId, owner: ownerId });
   return request<PersonalTestSubtask[]>(`/api/personal-test-subtasks?${query.toString()}`);
 }
 
-export function createPersonalTestSubtask(input: { testTaskId: string; title: string }) {
-  return request<PersonalTestSubtask>("/api/personal-test-subtasks", { method: "POST", body: JSON.stringify(input) });
+export function createPersonalTestSubtask(input: { testTaskId: string; title: string }, ownerId: PersonalCalendarOwnerId = "bill") {
+  return request<PersonalTestSubtask>("/api/personal-test-subtasks", { method: "POST", body: JSON.stringify({ ...input, owner: ownerId }) });
 }
 
-export function updatePersonalTestSubtask(subtaskId: string, input: { title?: string; completed?: boolean }) {
-  return request<PersonalTestSubtask>(`/api/personal-test-subtasks/${subtaskId}`, { method: "PATCH", body: JSON.stringify(input) });
+export function updatePersonalTestSubtask(subtaskId: string, input: { title?: string; completed?: boolean }, ownerId: PersonalCalendarOwnerId = "bill") {
+  const query = new URLSearchParams({ owner: ownerId });
+  return request<PersonalTestSubtask>(`/api/personal-test-subtasks/${subtaskId}?${query.toString()}`, { method: "PATCH", body: JSON.stringify(input) });
 }
 
-export async function deletePersonalTestSubtask(subtaskId: string) {
-  const response = await fetch(`${apiBaseUrl}/api/personal-test-subtasks/${subtaskId}`, { method: "DELETE" });
+export async function deletePersonalTestSubtask(subtaskId: string, ownerId: PersonalCalendarOwnerId = "bill") {
+  const query = new URLSearchParams({ owner: ownerId });
+  const response = await fetch(`${apiBaseUrl}/api/personal-test-subtasks/${subtaskId}?${query.toString()}`, { method: "DELETE" });
   if (!response.ok) throw new Error(`Request failed: ${response.status}`);
 }
 

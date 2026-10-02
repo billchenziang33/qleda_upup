@@ -17,7 +17,8 @@ test("personal task persistence is isolated from teaching tables", () => {
   assert.match(database, /category/);
   assert.match(database, /ensureSqliteColumn\(db, "personal_tasks", "isPriority"/);
   assert.match(database, /ensureMysqlColumn\(pool, "personal_tasks", "isPriority"/);
-  assert.match(server, /personal_workspace_owner_v1/);
+  assert.match(server, /defaultPersonalCalendarOwnerId = "bill"/);
+  assert.match(server, /z\.enum\(\["bill", "kevin", "lan", "monica"\]\)/);
   assert.match(server, /app\.get\("\/api\/personal-tasks"/);
   assert.match(server, /app\.post\("\/api\/personal-tasks"/);
   assert.match(server, /app\.patch\("\/api\/personal-tasks\/:taskId"/);
@@ -40,4 +41,13 @@ test("personal task mutations validate and scope records to the private owner", 
   assert.match(server, /isPriority = 1/);
   assert.match(server, /z\.literal\(""\)/);
   assert.match(server, /WHERE id = \? AND ownerId = \?/);
+  assert.match(server, /owner: personalCalendarOwnerIdSchema\.default/);
+  assert.match(database, /UPDATE personal_tasks SET ownerId/);
+});
+
+test("MySQL requests share schema initialization and retry it after initialization failure", () => {
+  assert.match(database, /if \(!schemaReady\)/);
+  assert.match(database, /if \(!schemaReadyPromise\)/);
+  assert.match(database, /await schemaReadyPromise/);
+  assert.match(database, /schemaReadyPromise = null/);
 });
