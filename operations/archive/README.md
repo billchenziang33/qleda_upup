@@ -43,3 +43,28 @@ For tests run npm ci, npm run build -w apps/api, then node
 --experimental-test-module-mocks --test apps/api/src/*.test.mjs
 apps/web/src/*.test.mjs operations/archive/*.test.mjs on Node 22, without
 database credentials. All integration fixtures are synthetic and local.
+
+## Full recovery drill (separate from scheduled task backups)
+
+Run `node operations/archive/restore-native.mjs PRIVATE_BACKUP MYSQL_HOME`
+on Windows with a trusted MySQL 8.0 distribution and a private logical capture.
+This tool cannot target an existing server. It creates a new rehearsal directory,
+uses an unpredictable shared-memory channel, checks that networking and file
+imports are disabled, imports the captured schema subset and rows, compares
+all ordered row digests, and shuts down its own server. Preserve the capture
+and readback.json privately. The data directory contains sensitive data, too.
+
+The capture format is deliberately narrow. schema.json records ordered
+information_schema tables, columns, indexes and foreign keys. Each table's
+JSON file contains ordered {b,h} pairs: canonical Base64 and SHA-256 of the
+UTF-8 MySQL JSON_ARRAY of all columns, ordered by the primary key. capture.json
+version 1 records {t,n,sig} per table (name, count and uppercase hex XOR of
+the first 15 hex digits of each SHA-256). Only finalize after pre/post
+counts, fingerprints and metadata agree. This check detects ordinary drift;
+separate read queries are NOT a transactional snapshot or point-in-time recovery.
+objects.json contains {key,size,etag,modified} for the qleda/ prefix. Store
+its contents under objects/ without that prefix. Compare the listing before
+and after download and reject missing or unsupported multipart ETags.
+Run only against a trusted, locally captured directory. The checks detect
+corruption, not malicious replacement of both data and checksums.
+The scheduled teaching backup does not produce a full database capture.
