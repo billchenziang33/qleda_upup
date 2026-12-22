@@ -1,11 +1,12 @@
 import { ArrowLeft, CalendarDays, Check, RefreshCw, Trash2, X } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { getPersonalWorkspace } from "./api";
 import { PersonalCalendarPlanner } from "./PersonalCalendarPlanner";
 import { PersonalTaskEditor } from "./PersonalTaskEditor";
 import { PriorityTodoPanel } from "./PriorityTodoPanel";
 import { TestSchedulePage } from "./TestSchedulePage";
 import type { PersonalCalendarOwnerId } from "./personalCalendarOwners";
-import { createPersonalTask, deletePersonalTask, getLocalDateKey, getMondayDateKey, getPersonalTaskCategory, getThreeWeekDates, loadCalendarTasksInRange, loadPriorityTasks, shiftDateKey, updatePersonalTask, type PersonalTask, type PersonalTaskDraft, type PersonalTaskCategory } from "./personalTasks";
+import { createPersonalTask, deletePersonalTask, getLocalDateKey, getMondayDateKey, getPersonalTaskCategory, getThreeWeekDates, shiftDateKey, updatePersonalTask, type PersonalTask, type PersonalTaskDraft, type PersonalTaskCategory } from "./personalTasks";
 
 const categoryLabels: Record<PersonalTaskCategory, string> = {
   class: "Class",
@@ -29,24 +30,42 @@ export function PersonalWorkspacePage({ onExit, ownerId, ownerName }: { onExit: 
   const [dayDetailsDate, setDayDetailsDate] = useState<string | null>(null);
   const [deleteCandidate, setDeleteCandidate] = useState<PersonalTask | null>(null);
   const [isDeletingTask, setIsDeletingTask] = useState(false);
-  const refresh = useCallback(async (nextWeekStart: string, showResult = false) => {
+  const refreshId = useRef(0);
+  const activeWrites = useRef(0);
+  const revision = useRef(0);
+  const deferredRead = useRef<(() => void) | null>(null);
+  function finishWrite() {
+    revision.current++;
+    if (--activeWrites.current === 0) deferredRead.current?.();
+  }
+  const refresh = useCallback(async function read(nextWeekStart: string, showResult = false): Promise<void> {
+    const id = ++refreshId.current;
+    const before = revision.current;
+    deferredRead.current = null;
     if (showResult) setRefreshResult(null);
     setIsLoading(true);
+    if (activeWrites.current) {
+      deferredRead.current = () => void read(nextWeekStart, showResult);
+      return;
+    }
     setError("");
     try {
       const dates = getThreeWeekDates(nextWeekStart);
-      const [nextCalendarTasks, nextPriorityTasks] = await Promise.all([
-        loadCalendarTasksInRange(dates[0], dates[dates.length - 1], ownerId),
-        loadPriorityTasks(ownerId)
-      ]);
-      setCalendarTasks(nextCalendarTasks);
-      setPriorityTasks(nextPriorityTasks);
+      const { calendar, priority } = await getPersonalWorkspace(dates[0], dates[dates.length - 1], ownerId);
+      if (id !== refreshId.current) return;
+      if (before !== revision.current || activeWrites.current) {
+        void read(nextWeekStart, showResult);
+        return;
+      }
+      setCalendarTasks(calendar);
+      setPriorityTasks(priority);
       if (showResult) setRefreshResult("success");
     } catch {
+      if (id !== refreshId.current) return;
       setError("Personal tasks could not be loaded. Please try again.");
       if (showResult) setRefreshResult("failure");
     } finally {
-      setIsLoading(false);
+      if (id === refreshId.current) setIsLoading(false);
     }
   }, [ownerId]);
 
@@ -58,6 +77,7 @@ export function PersonalWorkspacePage({ onExit, ownerId, ownerName }: { onExit: 
 
   useEffect(() => {
     if (!isTestScheduleView) void refresh(weekStart);
+    return () => { refreshId.current++; deferredRead.current = null; };
   }, [weekStart, refresh, isTestScheduleView]);
 
   function openCreate(date: string, isPriority = false) { setEditingTask(null); setEditorDate(date); setEditorIsPriority(isPriority); setIsEditorOpen(true); }
@@ -66,6 +86,7 @@ export function PersonalWorkspacePage({ onExit, ownerId, ownerName }: { onExit: 
   function closeEditor() { setEditorDate(null); setEditingTask(null); setEditorIsPriority(false); setIsEditorOpen(false); }
 
   async function saveTask(draft: PersonalTaskDraft) {
+    activeWrites.current++;
     setIsSaving(true);
     setError("");
     try {
@@ -89,11 +110,13 @@ export function PersonalWorkspacePage({ onExit, ownerId, ownerName }: { onExit: 
     } catch {
       setError("Personal task could not be saved. No changes were kept.");
     } finally {
+      finishWrite();
       setIsSaving(false);
     }
   }
 
   async function toggleTask(task: PersonalTask) {
+    activeWrites.current++;
     const setCurrentTasks = task.isPriority ? setPriorityTasks : setCalendarTasks;
     const previous = task.isPriority ? priorityTasks : calendarTasks;
     const optimistic = { ...task, completed: !task.completed, updatedAt: new Date().toISOString() };
@@ -104,6 +127,8 @@ export function PersonalWorkspacePage({ onExit, ownerId, ownerName }: { onExit: 
     } catch {
       setCurrentTasks(previous);
       setError("Task completion could not be updated. The previous state was restored.");
+    } finally {
+      finishWrite();
     }
   }
 
@@ -114,6 +139,7 @@ export function PersonalWorkspacePage({ onExit, ownerId, ownerName }: { onExit: 
   async function confirmDelete() {
     if (!deleteCandidate) return;
     const task = deleteCandidate;
+    activeWrites.current++;
     const setCurrentTasks = task.isPriority ? setPriorityTasks : setCalendarTasks;
     const previous = task.isPriority ? priorityTasks : calendarTasks;
     setIsDeletingTask(true);
@@ -125,6 +151,7 @@ export function PersonalWorkspacePage({ onExit, ownerId, ownerName }: { onExit: 
       setCurrentTasks(previous);
       setError("Personal task could not be deleted. The previous state was restored.");
     } finally {
+      finishWrite();
       setIsDeletingTask(false);
     }
   }

@@ -509,7 +509,36 @@ async function downloadParentFeedbackPng(input: {
   window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
 }
 
+function openBillCalendar() {
+  const url = "/?personal=1&owner=bill";
+  try {
+    window.history.pushState(null, "", url);
+  } catch {
+    window.location.assign(url);
+    return;
+  }
+  window.dispatchEvent(new Event("qleda:navigate"));
+  window.scrollTo(0, 0);
+}
+
+// Keep the loaded assets, but remount the portal so teaching effects and
+// personal state never survive a change of workspace.
+function PortalRoot() {
+  const [route, setRoute] = useState(window.location.search);
+  useEffect(() => {
+    const sync = () => setRoute(window.location.search);
+    window.addEventListener("popstate", sync);
+    window.addEventListener("qleda:navigate", sync);
+    return () => {
+      window.removeEventListener("popstate", sync);
+      window.removeEventListener("qleda:navigate", sync);
+    };
+  }, []);
+  return <App key={route} />;
+}
+
 function App() {
+  const disposed = useRef(false);
   const [dashboard, setDashboard] = useState<DashboardData | null>(null);
   const [portalMode, setPortalMode] = useState<PortalMode>("landing");
   const [studentPortalId, setStudentPortalId] = useState("");
@@ -664,7 +693,9 @@ function App() {
         }
 
         try {
+          if (disposed.current) return;
           const nextDashboard = await getDashboard();
+          if (disposed.current) return;
           const nextLoadedTaskFileTaskIds = new Set(nextDashboard.taskFilesLoadedTaskIds ?? []);
           const cachedTaskFiles =
             dashboardRef.current?.taskFiles.filter((file) => !nextLoadedTaskFileTaskIds.has(file.taskId)) ?? [];
@@ -694,6 +725,7 @@ function App() {
           setError("");
           return;
         } catch {
+          if (disposed.current) return;
           if (attempt === retryDelays.length - 1) throw new Error("Dashboard load failed");
         }
       }
@@ -715,8 +747,10 @@ function App() {
   }
 
   useEffect(() => {
+    disposed.current = false;
     if (isPersonalWorkspaceRoute()) return;
     void loadDashboard();
+    return () => { disposed.current = true; };
   }, []);
 
   useEffect(() => {
@@ -1860,7 +1894,7 @@ function App() {
       <section className="top-dashboard">
         <div className="top-dashboard-main">
           <section className="hero-card">
-            <CurtainBrandHero className="teacher-dashboard-curtain" onSecretLongPress={() => window.location.assign("/?personal=1&owner=bill")} />
+            <CurtainBrandHero className="teacher-dashboard-curtain" onSecretLongPress={openBillCalendar} />
             <div className="hero-panel teacher-hero-panel">
               <Sparkles size={28} />
               <strong>今日重点</strong>
@@ -2804,7 +2838,7 @@ function LandingPortal({ onTeacher, onStudent }: { onTeacher: () => void; onStud
   return (
     <main className="app-shell portal-shell">
       <section className="portal-hero">
-        <CurtainBrandHero onSecretLongPress={() => window.location.assign("/?personal=1&owner=bill")} />
+        <CurtainBrandHero onSecretLongPress={openBillCalendar} />
         <div className="portal-choice-panel">
           <p className="eyebrow">Choose Entrance</p>
           <h2>请选择进入身份</h2>
@@ -4532,4 +4566,4 @@ function FileSection({
   );
 }
 
-export default App;
+export default PortalRoot;

@@ -29,9 +29,9 @@ test("personal workspace keeps calendar, priorities, and responsive styling sepa
   assert.match(priority, /priority-todo-panel/);
   assert.match(priority, /onCreateTask/);
   assert.match(priority, /Add task/);
-  assert.match(page, /loadCalendarTasks/);
-  assert.match(page, /Promise\.all\(/);
-  assert.match(page, /loadPriorityTasks/);
+  assert.match(page, /getPersonalWorkspace/);
+  assert.match(page, /setCalendarTasks\(calendar\)/);
+  assert.match(page, /setPriorityTasks\(priority\)/);
   assert.match(page, /点击以刷新 Task/);
   assert.match(page, /refresh\(weekStart\)/);
   assert.match(styles, /\.personal-refresh-button/);
@@ -97,7 +97,8 @@ test("winter long press uses the five-second calendar threshold without removing
   assert.match(hero, /onPointerCancel/);
   assert.match(hero, /setFanPressed\(true\)/);
   assert.match(hero, /setFanPressed\(false\)/);
-  assert.equal((app.match(/\?personal=1&owner=bill/g) ?? []).length, 2);
+  assert.equal((app.match(/onSecretLongPress=\{openBillCalendar\}/g) ?? []).length, 2);
+  assert.match(app, /\?personal=1&owner=bill/);
 });
 
 test("calendar refresh uses one bounded date read and keeps the legacy month API", async () => {
@@ -106,7 +107,7 @@ test("calendar refresh uses one bounded date read and keeps the legacy month API
   assert.match(api, /getPersonalTasksInRange\(startDate: string, endDate: string/);
   assert.match(api, /getPersonalTasks\(month\?: string, scope/);
   assert.match(tasks, /loadCalendarTasksInRange\(startDate: string, endDate: string/);
-  assert.match(page, /loadCalendarTasksInRange\(dates\[0\], dates\[dates\.length - 1\]/);
+  assert.match(page, /getPersonalWorkspace\(dates\[0\], dates\[dates\.length - 1\]/);
   assert.doesNotMatch(page, /getMonthKeysForDates\(getThreeWeekDates/);
 });
 

@@ -19,6 +19,7 @@ const executable = ts.transpileModule(startup.getText(source), { compilerOptions
 function createHarness(getDashboard, initialDashboard = null) {
   const state = { errors: [], progress: [], waits: [], dashboards: [] };
   const context = {
+    disposed: { current: false },
     getDashboard,
     dashboardInitialRetryDelaysMs: [0, 5000, 10000, 15000, 30000],
     isLoadingDashboardRef: { current: false },
@@ -32,6 +33,15 @@ function createHarness(getDashboard, initialDashboard = null) {
   };
   return { load: runInNewContext(executable + "\nloadDashboard", context), state, context };
 }
+
+test("entering the calendar stops pending teaching retries", async () => {
+  let reads = 0;
+  const { load, context, state } = createHarness(async () => { reads++; throw Error("cold"); });
+  context.wait = async () => { context.disposed.current = true; };
+  await load();
+  assert.equal(reads, 1);
+  assert.equal(state.dashboards.length, 0);
+});
 
 function dashboard() {
   return { version: "test-version", taskFiles: [], taskFilesLoadedTaskIds: [], tasks: [], students: [] };

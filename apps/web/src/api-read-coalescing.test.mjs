@@ -5,7 +5,7 @@ import { setImmediate as nextTurn } from "node:timers/promises";
 import test from "node:test";
 import ts from "typescript";
 
-function harness(fetch) {
+function harness(fetch, timers = {}) {
   const modules = new Map();
   function load(name) {
     if (modules.has(name)) return modules.get(name).exports;
@@ -16,7 +16,7 @@ function harness(fetch) {
     runInNewContext(code, { module, exports: module.exports, require: dependency => {
       assert.match(dependency, /^\.\//);
       return load(dependency.slice(2));
-    }, __env: { PROD: false }, fetch, Headers, FormData, URLSearchParams, AbortSignal, console });
+    }, __env: { PROD: false }, fetch, Headers, FormData, URLSearchParams, AbortSignal, AbortController, setTimeout, clearTimeout, console, ...timers });
     return module.exports;
   }
   return load("api");
@@ -28,6 +28,52 @@ function deferred() {
   return { promise, resolve, reject };
 }
 const response = value => ({ ok: true, status: 200, json: async () => value });
+
+const range = ["2026-12-14", "2027-01-03", "bill"];
+test("workspace timeout cancels the first read and a later manual refresh is independent", async () => {
+  let expire, calls=0;
+  const api=harness(async (_, {signal}) => {
+    if (++calls > 1) return response({calendar:[],priority:[]});
+    return new Promise((_,reject)=>signal.addEventListener("abort",()=>reject(signal.reason)));
+  },{setTimeout:(fn,ms)=>{assert.equal(ms,30000);expire=fn;},clearTimeout:()=>{}});
+  const pending=api.getPersonalWorkspace(...range);
+  await nextTurn();
+  expire();
+  await assert.rejects(pending,{name:"AbortError"});
+  await api.getPersonalWorkspace(...range);
+  assert.equal(calls,2);
+});
+test("one workspace GET per refresh, no persisted cache or preflight headers; legacy API fetches priority once", async () => {
+  for (const legacy of [false, true]) {
+    const urls = [];
+    const data = { calendar: [{id:"day"}], priority: [{id:"priority"}] };
+    const api = harness(async (url, init) => {
+      urls.push(url);
+      assert.equal(init.cache, "no-store");
+      assert.equal(init.headers.has("Content-Type"), false);
+      assert.equal(init.method, undefined);
+      if (url.includes("scope=priority")) return response(data.priority);
+      assert.match(url, /startDate=2026-12-14&endDate=2027-01-03&owner=bill&includePriority=1/);
+      return response(legacy ? data.calendar : data);
+    });
+    for (let i=0; i<10; i++) {
+      const [a,b]=await Promise.all([api.getPersonalWorkspace(...range),api.getPersonalWorkspace(...range)]);
+      assert.equal(JSON.stringify(a), JSON.stringify(data));
+      assert.notEqual(a.calendar,b.calendar);
+    }
+    assert.equal(urls.length, legacy ? 20 : 10);
+  }
+});
+
+test("temporary gateway failure gets one retry; invalid data and authorization errors are not retried", async () => {
+  for (const status of [503, 403, 200]) {
+    let n = 0;
+    const api = harness(async () => ++n === 1 ? {ok:status===200,status,json:async()=>({})} : response({calendar:[],priority:[]}));
+    if (status===503) await api.getPersonalWorkspace(...range);
+    else await assert.rejects(api.getPersonalWorkspace(...range));
+    assert.equal(n,status===503?2:1);
+  }
+});
 
 test("simultaneous identical version checks share one fetch, with independent JSON results", async () => {
   const gate = deferred();

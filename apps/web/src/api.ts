@@ -56,7 +56,7 @@ async function request<T>(path: string, init?: RequestInit, shareRead = false): 
     });
 
     if (!response.ok) {
-      throw new Error(`Request failed: ${response.status}`);
+      throw Object.assign(new Error(`Request failed: ${response.status}`), { status: response.status });
     }
 
     return response.json() as Promise<T>;
@@ -82,6 +82,35 @@ export function getPersonalTasks(month?: string, scope: "calendar" | "priority" 
 export function getPersonalTasksInRange(startDate: string, endDate: string, ownerId: PersonalCalendarOwnerId = "bill", signal?: AbortSignal) {
   const query = new URLSearchParams({ scope: "calendar", startDate, endDate, owner: ownerId });
   return request<PersonalTask[]>(`/api/personal-tasks?${query.toString()}`, { signal }, true);
+}
+
+type WorkspaceData = { calendar: PersonalTask[]; priority: PersonalTask[] };
+
+export function getPersonalWorkspace(startDate: string, endDate: string, owner: PersonalCalendarOwnerId) {
+  const query = new URLSearchParams({ scope: "calendar", startDate, endDate, owner, includePriority: "1" });
+  const path = `/api/personal-tasks?${query}`;
+  return pendingJsonReads.read<WorkspaceData>(apiBaseUrl + path, async () => {
+    const controller = new AbortController();
+    const signal = controller.signal;
+    const timer = setTimeout(() => controller.abort(), 30000);
+    const read = () => request<WorkspaceData | PersonalTask[]>(path, { signal });
+    try {
+      const result = await read().catch(async error => {
+        if (signal.aborted || ![502, 503, 504].includes(error.status)) throw error;
+        await new Promise(resolve => setTimeout(resolve, 800));
+        signal.throwIfAborted();
+        return read();
+      });
+      // Older servers strip unknown options and return just the calendar.
+      if (Array.isArray(result)) {
+        return { calendar: result, priority: await getPersonalTasks(undefined, "priority", owner, signal) };
+      }
+      if (!Array.isArray(result?.calendar) || !Array.isArray(result?.priority)) throw Error("Invalid workspace response");
+      return result;
+    } finally {
+      clearTimeout(timer);
+    }
+  });
 }
 
 export function getPersonalTestTasks(months: string[] | undefined, ownerId: PersonalCalendarOwnerId = "bill", fromDate?: string) {
