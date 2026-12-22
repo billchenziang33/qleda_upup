@@ -52,6 +52,68 @@ async function read(path,query){
   return result;
 }
 
+const range={scope:"calendar",startDate:"2026-12-20",endDate:"2027-01-09",owner:"bill"};
+for(const [id,owner,date,priority] of [
+    ["first","bill",range.startDate,0],["last","bill",range.endDate,0],["past","bill","2026-12-19",0],
+    ["future","bill","2027-01-10",0],["todo","bill","",1],["other","lan",range.startDate,0],
+    ["in-range","bill",range.startDate,1],["private","lan","",1]
+  ]) db.run("INSERT INTO personal_tasks VALUES (?,?,?,'',?,'medium','homework',?,0,?,?)",[id,owner,id,date,priority,date,date]);
+test("workspace read matches two legacy queries across years, including undated priority tasks",async()=>{
+  const url="/api/personal-tasks";
+  const legacy=async()=>({
+    calendar:await read(url,range),priority:await read(url,{scope:"priority",owner:"bill"})
+  });
+  const expected=await legacy();
+  assert.deepEqual(expected.calendar.map(t=>t.id),["first","last"]);
+  assert.deepEqual(expected.priority.map(t=>t.id),["todo","in-range"]);
+  const counts=[];
+  for(const load of [legacy,()=>read(url,{...range,includePriority:"1"})]){
+    statements=0;
+    for(let i=0;i<10;i++)assert.deepEqual(await load(),expected);
+    counts.push(statements);
+  }
+  console.log({tenWorkspaceReads:counts});
+  assert.deepEqual(counts,[20,10]);
+  for(const params of [{month:"2027-01"},{...range,endDate:"2027-02-28"},{scope:"priority"}])
+    await assert.rejects(read(url,{...params,includePriority:"1"}), /./);
+});
+
+test("warm loopback HTTP comparison: parallel calendar and priority vs workspace",async t=>{
+  const server=app.listen(0,"127.0.0.1");
+  t.after(()=>new Promise(resolve=>server.close(resolve)));
+  await new Promise((resolve,reject)=>server.once("listening",resolve).once("error",reject));
+  const url="http://127.0.0.1:"+server.address().port+"/api/personal-tasks?owner=bill&scope=";
+  const range="calendar&startDate=2026-12-01&endDate=2026-12-21";
+  const metrics=[0,1].map(()=>({calls:0,bytes:0,sql:0,ms:[]}));
+  async function run(merged) {
+    const stats=metrics[Number(merged)];
+    async function get(query) {
+      const res=await fetch(url+query,{headers:{"Accept-Encoding":"gzip"}});
+      assert.equal(res.status,200);
+      stats.calls++;
+      const size=Number(res.headers.get("content-length"));
+      assert.ok(size>0);
+      stats.bytes+=size;
+      return res.json();
+    }
+    statements=0;
+    const start=performance.now();
+    const result=merged?await get(range+"&includePriority=1"):
+      await Promise.all([get(range),get("priority")]).then(([calendar,priority])=>({calendar,priority}));
+    stats.ms.push(performance.now()-start);
+    stats.sql+=statements;
+    return result;
+  }
+  assert.deepEqual(await run(false),await run(true));
+  for(const stat of metrics) Object.assign(stat,{calls:0,bytes:0,sql:0,ms:[]});
+  for(let i=0;i<10;i++)assert.deepEqual(await run(i%2===0),await run(i%2!==0));
+  assert.deepEqual(metrics.map(m=>[m.calls,m.sql]),[[20,20],[10,10]]);
+  console.log(JSON.stringify(metrics.map(({ms,...m})=>{
+    ms.sort((a,b)=>a-b);
+    return {...m,medianMs:(ms[4]+ms[5])/2,maxMs:ms[9]};
+  })));
+});
+
 test("same ten visible tests and fifty subtasks with missing dates and an unrelated calendar",async t=>{
   t.after(()=>db.close());
   const endpoint="/api/personal-test-tasks";

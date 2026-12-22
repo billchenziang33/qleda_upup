@@ -387,12 +387,16 @@ const dailyCheckTaskNoteSchema = z.object({
 
 const personalTaskDateSchema = z.string().regex(/^\d{4}-\d{2}-\d{2}$/).or(z.literal(""));
 const personalTaskMonthQuerySchema = z.object({
+  includePriority: z.literal("1").optional(),
   month: z.string().regex(/^\d{4}-\d{2}$/).optional(),
   startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
   endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
   scope: z.enum(["calendar", "priority"]).default("calendar"),
   owner: personalCalendarOwnerIdSchema.default(defaultPersonalCalendarOwnerId)
 }).superRefine((value, context) => {
+  if (value.includePriority && (value.scope !== "calendar" || !value.startDate || !value.endDate)) {
+    context.addIssue({ code: z.ZodIssueCode.custom, path: ["includePriority"], message: "calendar range required" });
+  }
   if (value.scope !== "calendar") return;
 
   const hasRange = Boolean(value.startDate || value.endDate);
@@ -1499,7 +1503,7 @@ app.get("/api/dashboard/version", async (_req, res, next) => {
 
 app.get("/api/personal-tasks", async (req, res, next) => {
   try {
-    const { month, startDate, endDate, scope, owner } = personalTaskMonthQuerySchema.parse(req.query);
+    const { month, startDate, endDate, scope, owner, includePriority } = personalTaskMonthQuerySchema.parse(req.query);
     const where = scope === "priority"
       ? "isPriority = 1"
       : startDate && endDate
@@ -1510,14 +1514,19 @@ app.get("/api/personal-tasks", async (req, res, next) => {
       : startDate && endDate
         ? [owner, startDate, endDate]
         : [owner, `${month}%`];
-    const tasks = await all<PersonalTaskRow>(
-      `SELECT id, ownerId, title, description, date, priority, category, isPriority, completed, createdAt, updatedAt
-       FROM personal_tasks
-       WHERE ownerId = ? AND ${where}
-       ORDER BY date ASC, completed ASC, createdAt ASC`,
-      params
+    // Keep the range and priority predicates separate for their respective indexes.
+    const select = `SELECT id, ownerId, title, description, date, priority, category, isPriority, completed, createdAt, updatedAt
+                    FROM personal_tasks WHERE ownerId = ? AND`;
+    const extra = includePriority ? ` UNION ALL ${select} isPriority = 1` : "";
+    const rows = await all<PersonalTaskRow>(
+      `${select} ${where}${extra} ORDER BY date ASC, completed ASC, createdAt ASC`,
+      includePriority ? [...params, owner] : params
     );
-    res.json(tasks.map(mapPersonalTask));
+    const tasks = rows.map(mapPersonalTask);
+    res.json(includePriority ? {
+      calendar: tasks.filter(task => !task.isPriority),
+      priority: tasks.filter(task => task.isPriority)
+    } : tasks);
   } catch (error) {
     next(error);
   }
