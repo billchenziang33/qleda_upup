@@ -71,8 +71,38 @@ async function fixture(t) {
     });
     return {status:result.status, data:await result.json()};
   }
-  return {db, rows, request, invalidated:()=>invalidated, setExport:value=>{exportBytes=value;}};
+  return {db, rows, request, invalidated:()=>invalidated, setExport:value=>{exportBytes=value;},
+    localFetch: (_, options) => fetch("http://127.0.0.1:"+http.address().port+"/archive",options)};
 }
+
+test("end to end: a verified local batch gates both retention windows", async t => {
+  t.mock.timers.enable({apis:["Date"], now:clock()});
+  const {localFetch, rows}=await fixture(t);
+  const {createClient, archiveBatch, verifyBackup}=await import("../../../operations/archive/client.mjs");
+  const {mkdtemp,readFile}=await import("node:fs/promises");
+  const {tmpdir}=await import("node:os");
+  const {join}=await import("node:path");
+  const request=createClient(keys.privateKey,localFetch);
+  const root=await mkdtemp(join(tmpdir(),"qleda-archive-integration-"));
+  const backupOnly=await archiveBatch({root,request});
+  assert.equal(backupOnly.verified,2);
+  assert.equal(backupOnly.committed,0);
+  assert.equal(rows("SELECT * FROM tasks").length,3);
+  const confirmed=await archiveBatch({root,request,apply:true});
+  assert.equal(confirmed.committed,2);
+  const dir=join(root,confirmed.directory);
+  const manifest=JSON.parse(await readFile(join(dir,"manifest.json"),"utf8"));
+  for(const item of manifest){
+    await verifyBackup(dir,item);
+    const receipt=JSON.parse(await readFile(join(dir,item.digest,"receipt.json"),"utf8"));
+    assert.equal(receipt.digest,item.digest);
+    assert.equal(receipt.committed,item.id);
+  }
+  assert.deepEqual(rows("SELECT id FROM tasks"),[{id:"t3"}]);
+  assert.equal(rows("SELECT * FROM personal_tasks").length,1);
+  assert.equal(rows("SELECT * FROM task_files")[0].id,"f2");
+  assert.equal((await archiveBatch({root,request,apply:true})).verified,0);
+});
 
 test("no key, forged, tampered, expired or missing receipt cannot delete", async t => {
   const {request, rows} = await fixture(t);
