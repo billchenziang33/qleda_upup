@@ -443,9 +443,10 @@ const personalOwnerQuerySchema = z.object({ owner: personalCalendarOwnerIdSchema
 const personalTestTaskQuerySchema = z.object({
   months: z.string().min(1).max(95)
     .transform((value) => [...new Set(value.split(","))])
-    .pipe(z.array(z.string().length(7).regex(/^\d{4}-(0[1-9]|1[0-2])$/)).min(1).max(12)),
+    .pipe(z.array(z.string().length(7).regex(/^\d{4}-(0[1-9]|1[0-2])$/)).min(1).max(12)).optional(),
+  fromDate: z.iso.date().optional(),
   owner: personalCalendarOwnerIdSchema.default(defaultPersonalCalendarOwnerId)
-});
+}).refine(value => value.months || value.fromDate, "months or fromDate required");
 const personalTestSubtaskBatchIdsSchema = z.string().trim().min(1).max(8192)
   .transform((value) => value.split(",").map((id) => id.trim()))
   .pipe(z.array(z.string().min(1).max(80)).min(1).max(100))
@@ -1512,15 +1513,25 @@ app.get("/api/personal-tasks", async (req, res, next) => {
 
 app.get("/api/personal-test-tasks", async (req, res, next) => {
   try {
-    const { months, owner } = personalTestTaskQuerySchema.parse(req.query);
+    const { months, fromDate, owner } = personalTestTaskQuerySchema.parse(req.query);
+    const conditions: string[] = [];
+    const params: string[] = [owner];
+    if (fromDate) {
+      conditions.push("date >= ?");
+      params.push(fromDate);
+    }
+    if (months) {
+      conditions.push(`(${months.map(() => "date LIKE ?").join(" OR ")})`);
+      params.push(...months.map(month => `${month}%`));
+    }
     const tasks = await all<PersonalTaskRow>(
       `SELECT id, ownerId, title, description, date, priority, category, isPriority, completed, createdAt, updatedAt
        FROM personal_tasks
        WHERE ownerId = ? AND isPriority = 0
-         AND (${months.map(() => "date LIKE ?").join(" OR ")})
+         AND ${conditions.join(" AND ")}
          AND (category = 'test' OR category IS NULL OR category = '')
        ORDER BY date ASC, completed ASC, createdAt ASC`,
-      [owner, ...months.map((month) => `${month}%`)]
+      params
     );
     res.json(tasks
       .filter((task) => (task.category || inferPersonalTaskCategory(task.title)) === "test")

@@ -84,8 +84,10 @@ export function getPersonalTasksInRange(startDate: string, endDate: string, owne
   return request<PersonalTask[]>(`/api/personal-tasks?${query.toString()}`, { signal }, true);
 }
 
-export function getPersonalTestTasks(months: string[], ownerId: PersonalCalendarOwnerId = "bill", fromDate?: string) {
-  const query = new URLSearchParams({ months: months.join(","), owner: ownerId });
+export function getPersonalTestTasks(months: string[] | undefined, ownerId: PersonalCalendarOwnerId = "bill", fromDate?: string) {
+  const query = new URLSearchParams();
+  if (months) query.set("months", months.join(","));
+  query.set("owner", ownerId);
   if (fromDate) query.set("fromDate", fromDate);
   return request<PersonalTask[]>(`/api/personal-test-tasks?${query.toString()}`, undefined, true);
 }
@@ -110,10 +112,14 @@ export function getPersonalTestSubtasks(testTaskId: string, ownerId: PersonalCal
   return request<PersonalTestSubtask[]>(`/api/personal-test-subtasks?${query.toString()}`);
 }
 
-export function getPersonalTestSubtasksBatch(testTaskIds: string[], ownerId: PersonalCalendarOwnerId = "bill") {
-  if (testTaskIds.length === 0) return Promise.resolve({} as Record<string, PersonalTestSubtask[]>);
-  const query = new URLSearchParams({ testTaskIds: testTaskIds.join(","), owner: ownerId });
-  return request<Record<string, PersonalTestSubtask[]>>(`/api/personal-test-subtasks?${query.toString()}`);
+export async function getPersonalTestSubtasksBatch(testTaskIds: string[], ownerId: PersonalCalendarOwnerId = "bill") {
+  const groups: Record<string, PersonalTestSubtask[]> = Object.create(null);
+  // An upcoming schedule is no longer limited to a single term. Respect the API's 100-parent limit.
+  for (let i = 0; i < testTaskIds.length; i += 100) {
+    const query = new URLSearchParams({ testTaskIds: testTaskIds.slice(i, i + 100).join(","), owner: ownerId });
+    Object.assign(groups, await request<Record<string, PersonalTestSubtask[]>>(`/api/personal-test-subtasks?${query.toString()}`));
+  }
+  return groups;
 }
 
 export function createPersonalTestSubtask(input: { testTaskId: string; title: string; date: string }, ownerId: PersonalCalendarOwnerId = "bill") {

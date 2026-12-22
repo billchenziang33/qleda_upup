@@ -65,7 +65,8 @@ test("personal workspace keeps calendar, priorities, and responsive styling sepa
   assert.match(page, /Test Schedule/);
   assert.match(page, /ownerId/);
   assert.match(page, /ownerName/);
-  assert.match(schedule, /semesterMonths/);
+  assert.match(schedule, /loadUpcomingTestTasks\(today, ownerId\)/);
+  assert.doesNotMatch(schedule, /Fall 2026|const semesterMonths/);
   assert.match(schedule, /getPersonalTaskCategory\(task\) === "test"/);
   assert.match(schedule, /Add subtask/);
   assert.match(schedule, /test-subtask-save/);
@@ -135,7 +136,7 @@ test("Test Schedule subtasks require a date and send it with the selected calend
 test("Test Schedule batches subtask reads and skips unused workspace reads", async () => {
   const api = await readFile(new URL("./api.ts", root), "utf8");
   assert.match(api, /getPersonalTestSubtasksBatch\(testTaskIds: string\[\]/);
-  assert.match(api, /new URLSearchParams\(\{ testTaskIds: testTaskIds\.join\(","\), owner: ownerId \}\)/);
+  assert.match(api, /new URLSearchParams\(\{ testTaskIds: testTaskIds\.slice\(i, i \+ 100\)\.join\(","\), owner: ownerId \}\)/);
   assert.match(schedule, /loadTestSubtasksBatch\(tests\.map\(\(test\) => test\.id\), ownerId\)/);
   assert.doesNotMatch(schedule, /Promise\.all\(tests\.map/);
   assert.match(page, /if \(!isTestScheduleView\) void refresh\(weekStart\)/);

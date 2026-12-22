@@ -207,7 +207,24 @@ test("exactly twelve unique months are accepted with bounded SQL parameters", as
   assert.equal(reads[0].params.length, 13);
 });
 
+test("an inclusive start date without months crosses terms in one owner-scoped read",async()=>{
+  const result=await request("/api/personal-test-tasks?fromDate=2026-12-01&owner=lan");
+  assert.equal(result.statusCode,200);
+  assert.deepEqual(result.body,expected(["2026-12","2027-01","2027-02"],"lan"));
+  assert.deepEqual(reads[0].params,["lan","2026-12-01"]);
+  assert.equal(reads.length,1);
+  assert.match(reads[0].sql,/date >= \?/);
+  assert.equal((await request("/api/personal-test-tasks?fromDate=2028-02-29")).statusCode,200);
+});
+
+test("an old client may provide both a start date and months",async()=>{
+  const result=await request(query("2026-10,2026-12")+"&fromDate=2026-10-31");
+  assert.deepEqual(result.body,expected(["2026-10","2026-12"]).filter(row=>row.date>="2026-10-31"));
+});
+
 const invalidQueries = [
+  ["impossible date", "/api/personal-test-tasks?fromDate=2027-02-29"],
+  ["invalid day plus months", query("2027-01")+"&fromDate=2026-12-32"],
   ["missing months", "/api/personal-test-tasks"],
   ["empty months", query("")],
   ["whitespace", query(" ")],

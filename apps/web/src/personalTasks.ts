@@ -124,8 +124,8 @@ export function loadCalendarTasksInRange(startDate: string, endDate: string, own
   return getPersonalTasksInRange(startDate, endDate, ownerId);
 }
 
-export function loadSemesterTestTasks(months: string[], ownerId: PersonalCalendarOwnerId = "bill", fromDate?: string) {
-  return getPersonalTestTasks(months, ownerId, fromDate);
+export function loadUpcomingTestTasks(fromDate: string, ownerId: PersonalCalendarOwnerId = "bill") {
+  return getPersonalTestTasks(undefined, ownerId, fromDate);
 }
 
 export function loadPriorityTasks(ownerId: PersonalCalendarOwnerId = "bill", signal?: AbortSignal) {

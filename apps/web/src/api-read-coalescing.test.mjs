@@ -146,6 +146,22 @@ test("request headers, cache mode, write bodies, and nonshared dashboard reads s
   assert.equal(calls.filter(call => call.url === "/api/dashboard").length, 2);
 });
 
+test("upcoming tests omit months and split large subtask reads at the API limit",async()=>{
+  const urls=[];
+  const api=harness(async url=>{
+    urls.push(url);
+    const ids=new URL(url,"http://localhost").searchParams.get("testTaskIds");
+    return response(ids ? Object.fromEntries(ids.split(",").map(id=>[id,[]])) : []);
+  });
+  await api.getPersonalTestTasks(undefined,"bill","2026-12-31");
+  assert.equal(urls[0],"/api/personal-test-tasks?owner=bill&fromDate=2026-12-31");
+  const ids=Array.from({length:201},(_,i)=>"test-"+i);
+  const result=await api.getPersonalTestSubtasksBatch(ids,"bill");
+  assert.deepEqual(Object.keys(result),ids);
+  assert.ok(urls.slice(1).every(url=>new URL(url,"http://localhost").searchParams.get("owner")==="bill"));
+  assert.deepEqual(urls.slice(1).map(url=>new URL(url,"http://localhost").searchParams.get("testTaskIds").split(",").length),[100,100,1]);
+});
+
 test("semester test reads preserve months/owner and share only the identical in-flight URL", async () => {
   const calls = [];
   const gate = deferred();

@@ -1,15 +1,20 @@
 import { ArrowLeft, Check, Plus, Trash2, X } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
-import { deletePersonalTask, getLocalDateKey, getPersonalTaskCategory, loadSemesterTestTasks, type PersonalTask } from "./personalTasks";
+import { deletePersonalTask, getLocalDateKey, getPersonalTaskCategory, loadUpcomingTestTasks, type PersonalTask } from "./personalTasks";
 import { createTestSubtask, deleteTestSubtask, loadTestSubtasksBatch, updateTestSubtask, type TestSubtask } from "./testSubtasks";
 import type { PersonalCalendarOwnerId } from "./personalCalendarOwners";
 
-const semesterMonths = ["2026-09", "2026-10", "2026-11", "2026-12"];
+function termLabel(date: string) {
+  const month = Number(date.slice(5, 7));
+  const term = month <= 4 ? "Winter" : month <= 8 ? "Summer" : "Fall";
+  return `${term} ${date.slice(0, 4)}`;
+}
 
 type SubtasksByTest = Record<string, TestSubtask[]>;
 
 export function TestSchedulePage({ onBack, ownerId, ownerName }: { onBack: () => void; ownerId: PersonalCalendarOwnerId; ownerName: string }) {
   const [calendarTasks, setCalendarTasks] = useState<PersonalTask[]>([]);
+  const [visibleFrom, setVisibleFrom] = useState(() => getLocalDateKey());
   const [subtasks, setSubtasks] = useState<SubtasksByTest>({});
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState("");
@@ -27,7 +32,8 @@ export function TestSchedulePage({ onBack, ownerId, ownerName }: { onBack: () =>
       setError("");
       try {
         const today = getLocalDateKey();
-        const semesterTasks = await loadSemesterTestTasks(semesterMonths, ownerId, today);
+        const semesterTasks = await loadUpcomingTestTasks(today, ownerId);
+        if (cancelled) return;
         const uniqueTasks = new Map<string, PersonalTask>();
         semesterTasks.forEach((task) => {
           if (!task.isPriority && task.date >= today && getPersonalTaskCategory(task) === "test") uniqueTasks.set(task.id, task);
@@ -47,7 +53,27 @@ export function TestSchedulePage({ onBack, ownerId, ownerName }: { onBack: () =>
     return () => { cancelled = true; };
   }, [ownerId]);
 
-  const pendingCount = useMemo(() => calendarTasks.reduce((count, task) => count + (task.completed ? 0 : 1), 0), [calendarTasks]);
+  useEffect(() => {
+    let timer: number;
+    function updateDay() {
+      window.clearTimeout(timer);
+      const now = new Date();
+      setVisibleFrom(getLocalDateKey(now));
+      const midnight = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+      timer = window.setTimeout(updateDay, midnight.getTime() - now.getTime());
+    }
+    updateDay();
+    document.addEventListener("visibilitychange", updateDay);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", updateDay);
+    };
+  }, []);
+
+  const visibleTests = useMemo(() => calendarTasks.filter(task => task.date >= visibleFrom), [calendarTasks, visibleFrom]);
+  const firstTerm = termLabel(visibleTests[0]?.date ?? visibleFrom);
+  const lastTerm = termLabel(visibleTests.at(-1)?.date ?? visibleFrom);
+  const pendingCount = visibleTests.filter(task => !task.completed).length;
 
   async function submitSubtask(testTaskId: string) {
     const title = newSubtaskTitle.trim();
@@ -118,13 +144,13 @@ export function TestSchedulePage({ onBack, ownerId, ownerName }: { onBack: () =>
   return <main className="test-schedule-shell">
     <header className="test-schedule-header">
       <button type="button" className="portal-return-button" onClick={onBack}><ArrowLeft size={16} />Back to Personal Workspace</button>
-      <div><span>{ownerName} · Personal Test Planner</span><h1>Test Schedule</h1><p>Fall 2026 · {pendingCount} test{pendingCount === 1 ? "" : "s"} to review</p></div>
+      <div><span>{ownerName} · Personal Test Planner</span><h1>Test Schedule</h1><p>{firstTerm === lastTerm ? firstTerm : `${firstTerm} / ${lastTerm}`} · {pendingCount} test{pendingCount === 1 ? "" : "s"} to review</p></div>
     </header>
     {error ? <p className="personal-workspace-error">{error}</p> : null}
     {isLoading ? <p className="personal-workspace-loading">Loading Test Schedule...</p> : null}
-    {!isLoading && calendarTasks.length === 0 ? <section className="test-schedule-empty"><h2>No Test tasks yet</h2><p>Add a calendar task with category Test to see it here.</p></section> : null}
+    {!isLoading && visibleTests.length === 0 ? <section className="test-schedule-empty"><h2>No Test tasks yet</h2><p>Add a calendar task with category Test to see it here.</p></section> : null}
     <section className="test-schedule-list">
-      {calendarTasks.map((testTask) => <article key={testTask.id} className={`test-schedule-card${testTask.completed ? " is-complete" : ""}`}>
+      {visibleTests.map((testTask) => <article key={testTask.id} className={`test-schedule-card${testTask.completed ? " is-complete" : ""}`}>
         <div className="test-schedule-card-heading">
           <div><span className="test-schedule-category">Test</span><h2>{testTask.title}</h2><time>{testTask.date}</time></div>
           <div className="test-schedule-card-actions">
