@@ -5,7 +5,7 @@ import test from "node:test";
 const server = await readFile(new URL("./server.ts", import.meta.url), "utf8");
 
 test("dashboard retains its two-day display, without starting a retention delete", () => {
-  assert.match(server, /oldCompletedTaskRetentionDays = 2/);
+  assert.match(server, /oldCompletedTaskRetentionDays = completedRetentionDays/);
   assert.match(server, /countTasksWithinDays\(visibleTasks, oldCompletedTaskRetentionDays\)/);
   const maintenance = server.match(/function scheduleDashboardMaintenance\(\) \{([\s\S]*?)\n\}/)?.[1] ?? "";
   assert.match(maintenance, /await reconcileTaskEvidenceIfDue\(\)/);

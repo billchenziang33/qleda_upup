@@ -5,6 +5,8 @@ import mysql, { type Pool, type RowDataPacket } from "mysql2/promise";
 import initSqlJs, { type Database, type SqlJsStatic } from "sql.js";
 import { observeSql } from "./resource-metrics.js";
 import { createReadSingleFlight } from "./read-single-flight.js";
+import type { ArchiveTx } from "./teaching-archive.js";
+import type { ResultSetHeader } from "mysql2/promise";
 
 export type RowValue = string | number | null;
 export type DatabaseStatement = { sql: string; params?: RowValue[] };
@@ -646,6 +648,28 @@ export async function run(sql: string, params: RowValue[] = []) {
     });
   } finally {
     pendingReads.invalidate();
+  }
+}
+
+// Expiry is a production-only path. Never fall back to a local SQLite database.
+export async function archiveTransaction<T>(work: (tx: ArchiveTx) => Promise<T>) {
+  if (!useMysql) throw new Error("MySQL required for archive commit");
+  const connection = await (await getMysqlPool()).getConnection();
+  pendingReads.invalidate();
+  try {
+    await connection.beginTransaction();
+    const result = await work({
+      rows: async (sql, args) => observeSql(async () => (await connection.execute<RowDataPacket[]>(sql, args))[0]),
+      write: async (sql, args) => observeSql(async () => (await connection.execute<ResultSetHeader>(sql, args))[0].affectedRows)
+    });
+    await connection.commit();
+    return result;
+  } catch (error) {
+    await connection.rollback();
+    throw error;
+  } finally {
+    pendingReads.invalidate();
+    connection.release();
   }
 }
 

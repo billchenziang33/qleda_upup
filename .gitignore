@@ -12,6 +12,7 @@ apps/api/data/exports/
 Thumbs.db
 apps/api/data/
 *.pem
+*.dpapi
 *.key
 .env.*
 !.env.example

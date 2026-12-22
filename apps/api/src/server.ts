@@ -14,6 +14,7 @@ import { createResourceMetrics } from "./resource-metrics.js";
 import { createJsonCompressionMiddleware } from "./response-compression.js";
 import { createReadSingleFlight } from "./read-single-flight.js";
 import { dashboardVisibleTasksSql } from "./dashboard-visible-tasks.js";
+import { archiveHandler, archiveVerifier, completedRetentionDays, openArchiveStore } from "./teaching-archive.js";
 import { deleteStoredFile, readStoredFile, writeStoredFile } from "./cloud-storage.js";
 
 type Priority = "high" | "medium" | "low";
@@ -180,7 +181,7 @@ const port = Number(process.env.PORT ?? 4000);
 const host = process.env.HOST ?? "0.0.0.0";
 const uploadDirectory = fileURLToPath(new URL("../data/uploads", import.meta.url));
 const exportDirectory = fileURLToPath(new URL("../data/exports", import.meta.url));
-const oldCompletedTaskRetentionDays = 2;
+const oldCompletedTaskRetentionDays = completedRetentionDays;
 const taskEvidenceReconciliationIntervalMs = 12 * 60 * 60 * 1000;
 const defaultPersonalCalendarOwnerId = "bill";
 const personalCalendarOwnerIdSchema = z.enum(["bill", "kevin", "lan", "monica"]);
@@ -587,10 +588,14 @@ async function ensureTeacherUser(name: string) {
   return { id, name: normalizedName };
 }
 
-async function touchDashboardVersion(timestamp = now()) {
+function invalidateDashboard() {
   dashboardResponseCache = null;
   dashboardCacheRevision++;
   dashboardBuilds.invalidate();
+}
+
+async function touchDashboardVersion(timestamp = now()) {
+  invalidateDashboard();
   const marker = `${timestamp}:${createId("dv")}`;
   if (databaseType() === "mysql") {
     await run(
@@ -1460,6 +1465,13 @@ async function createParentFeedbackImage(input: {
   await writeStoredFile("exports", exportedName, Buffer.from(svg, "utf8"));
   return { id, exportedName, exportedUrl };
 }
+
+app.post("/api/internal/teaching-archive", archiveHandler(openArchiveStore({
+  rows: (sql, args) => all(sql, args),
+  transaction: async work => (await import("./db.js")).archiveTransaction(work),
+  readExport: name => readStoredFile("exports", name),
+  invalidate: invalidateDashboard
+}), archiveVerifier()));
 
 app.get("/health", (_req, res) => {
   res.json({ ok: true, service: "qleda-api", database: databaseType() });
