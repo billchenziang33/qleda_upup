@@ -1,5 +1,237 @@
 import { useEffect, useRef, useState, type PointerEvent } from "react";
-import type { Line, LineBasicMaterial } from "three";
+import type { Line, LineBasicMaterial, Mesh, Sprite, SpriteMaterial } from "three";
+import { getWinterEmberMotion, getWinterFlameMotion, getWinterSceneMotion, getWinterScenePoint, getWinterSnowfall, WINTER_CALENDAR_LONG_PRESS_MS, WINTER_SNOWFLAKE_COUNT } from "./winterSceneMotion";
+
+function createWinterScene(THREE: typeof import("three"), targetCanvas: HTMLCanvasElement, isHeating: () => boolean, useReferencePanel: boolean) {
+  const renderer = new THREE.WebGLRenderer({ alpha: true, antialias: true, canvas: targetCanvas, powerPreference: "high-performance" });
+  renderer.setClearAlpha(0);
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
+
+  const scene = new THREE.Scene();
+  const camera = new THREE.OrthographicCamera(-4, 4, 2.8, -2.8, 0.1, 30);
+  camera.position.set(0, 0, 10);
+  camera.lookAt(0, 0, 0);
+
+  const flakes: Array<{ mesh: Mesh; material: InstanceType<typeof THREE.MeshBasicMaterial>; normalizedX: number; phase: number }> = [];
+  const smokePuffs: Array<{ mesh: Mesh; phase: number; drift: number }> = [];
+  const flames: Array<{ sprite: Sprite; material: SpriteMaterial; baseX: number; width: number; height: number; phase: number; index: number }> = [];
+  const flameTextures: InstanceType<typeof THREE.CanvasTexture>[] = [];
+  const snowGeometry = new THREE.CircleGeometry(0.5, 8);
+  const emberGeometry = new THREE.CircleGeometry(0.5, 8);
+  const embers: Array<{ mesh: Mesh; material: InstanceType<typeof THREE.MeshBasicMaterial>; index: number }> = [];
+  const smokeMaterial = new THREE.MeshBasicMaterial({ color: 0xf2f4ee, transparent: true, opacity: 0.34, depthWrite: false });
+  function createFlameTexture(variant: number) {
+    const canvas = document.createElement("canvas");
+    canvas.width = 48;
+    canvas.height = 72;
+    const context = canvas.getContext("2d");
+    if (context) {
+      context.scale(canvas.width / 128, canvas.height / 192);
+      const lean = variant - 2;
+      const flameGradient = context.createLinearGradient(0, 192, 0, 8);
+      flameGradient.addColorStop(0, "rgba(255, 192, 58, 0.94)");
+      flameGradient.addColorStop(0.34, "rgba(255, 112, 24, 0.9)");
+      flameGradient.addColorStop(0.78, "rgba(232, 66, 18, 0.68)");
+      flameGradient.addColorStop(1, "rgba(210, 54, 20, 0)");
+      context.shadowColor = "rgba(255, 107, 18, 0.7)";
+      context.shadowBlur = 18;
+      context.fillStyle = flameGradient;
+      context.beginPath();
+      context.moveTo(64, 188);
+      context.bezierCurveTo(24 + variant * 3.6, 164, 36 - lean * 2.4, 124, 50 + lean * 3.2, 96);
+      context.bezierCurveTo(58 + lean * 1.6, 68, 50 + lean * 6.8, 54, 62 + lean * 5.6, 14 + variant * 4);
+      context.bezierCurveTo(78 + lean * 4.4, 56, 94 + lean * 2.2, 82, 92 - lean * 3, 112);
+      context.bezierCurveTo(112 - variant * 2.8, 152, 92 + lean * 2, 176, 64, 188);
+      context.fill();
+      context.shadowBlur = 0;
+      const coreGradient = context.createLinearGradient(0, 184, 0, 70);
+      coreGradient.addColorStop(0, "rgba(255, 250, 206, 0.96)");
+      coreGradient.addColorStop(0.48, "rgba(255, 208, 96, 0.84)");
+      coreGradient.addColorStop(1, "rgba(255, 154, 42, 0)");
+      context.fillStyle = coreGradient;
+      context.beginPath();
+      context.moveTo(64, 182);
+      context.bezierCurveTo(46 + lean * 2, 158, 56 - lean * 2, 132, 64 + lean * 2.8, 98);
+      context.bezierCurveTo(78 + lean * 2, 132, 84 - lean * 2, 160, 64, 182);
+      context.fill();
+    }
+    const texture = new THREE.CanvasTexture(canvas);
+    texture.magFilter = THREE.NearestFilter;
+    texture.minFilter = THREE.NearestFilter;
+    flameTextures.push(texture);
+    return texture;
+  }
+
+  const glowCanvas = document.createElement("canvas");
+  glowCanvas.width = glowCanvas.height = 128;
+  const glowContext = glowCanvas.getContext("2d");
+  const glowGradient = glowContext?.createRadialGradient(64, 64, 4, 64, 64, 64);
+  if (glowContext && glowGradient) {
+    glowGradient.addColorStop(0, "rgba(255, 151, 42, 0.62)");
+    glowGradient.addColorStop(0.35, "rgba(255, 114, 25, 0.27)");
+    glowGradient.addColorStop(1, "rgba(255, 94, 20, 0)");
+    glowContext.fillStyle = glowGradient;
+    glowContext.fillRect(0, 0, 128, 128);
+  }
+  const glowTexture = new THREE.CanvasTexture(glowCanvas);
+  const glow = new THREE.Sprite(new THREE.SpriteMaterial({ map: glowTexture, transparent: true, depthWrite: false }));
+  scene.add(glow);
+
+  const flameAnchors = [
+    { x: 0.319, width: 0.026, height: 0.092, phase: 0.4 },
+    { x: 0.33, width: 0.021, height: 0.078, phase: 1.5 },
+    { x: 0.341, width: 0.031, height: 0.116, phase: 2.4 },
+    { x: 0.352, width: 0.022, height: 0.088, phase: 1.0 },
+    { x: 0.365, width: 0.029, height: 0.103, phase: 0.2 },
+    { x: 0.376, width: 0.018, height: 0.074, phase: 2.9 },
+    { x: 0.356, width: 0.015, height: 0.065, phase: 3.7 }
+  ];
+  flameAnchors.forEach((anchor, index) => {
+    const material = new THREE.SpriteMaterial({
+      map: createFlameTexture(index),
+      transparent: true,
+      opacity: 0.82,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false
+    });
+    const sprite = new THREE.Sprite(material);
+    flames.push({ sprite, material, baseX: anchor.x, width: anchor.width, height: anchor.height, phase: anchor.phase, index });
+    scene.add(sprite);
+  });
+
+  for (let index = 0; index < 9; index += 1) {
+    const material = new THREE.MeshBasicMaterial({
+      color: index % 3 === 0 ? 0xfff0a3 : 0xff9c36,
+      transparent: true,
+      opacity: 0,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false
+    });
+    const mesh = new THREE.Mesh(emberGeometry, material);
+    scene.add(mesh);
+    embers.push({ mesh, material, index });
+  }
+
+  for (let index = 0; index < 8; index += 1) {
+    const size = 0.026 + (index % 3) * 0.006;
+    const puff = new THREE.Mesh(new THREE.BoxGeometry(size, size, 0.008), smokeMaterial.clone());
+    scene.add(puff);
+    smokePuffs.push({ mesh: puff, phase: index / 8, drift: index * 0.87 });
+  }
+
+  const snowflakeCount = WINTER_SNOWFLAKE_COUNT;
+  for (let index = 0; index < snowflakeCount; index += 1) {
+    const flakeMaterial = new THREE.MeshBasicMaterial({ color: 0xf5fbff, transparent: true, opacity: 0.78, depthWrite: false });
+    const flake = new THREE.Mesh(snowGeometry, flakeMaterial);
+    scene.add(flake);
+    flakes.push({
+      mesh: flake,
+      material: flakeMaterial,
+      normalizedX: (useReferencePanel ? 0.535 : 0.535) + ((index * 37) % snowflakeCount) / snowflakeCount * (useReferencePanel ? 0.16 : 0.185),
+      phase: index
+    });
+  }
+
+  let frame = 0;
+  let startTime = 0;
+  let width = 0;
+  let height = 0;
+  let viewWidth = 8;
+  const viewHeight = 5.6;
+  function resize() {
+    width = targetCanvas.clientWidth || 1;
+    height = targetCanvas.clientHeight || 1;
+    const aspect = width / Math.max(height, 1);
+    viewWidth = viewHeight * aspect;
+    camera.left = -viewWidth / 2;
+    camera.right = viewWidth / 2;
+    camera.top = viewHeight / 2;
+    camera.bottom = -viewHeight / 2;
+    camera.updateProjectionMatrix();
+    renderer.setSize(width, height, false);
+    const firePoint = getWinterScenePoint(0.345, 0.565, viewWidth, viewHeight);
+    glow.position.set(firePoint.x, firePoint.y, 0.02);
+    glow.scale.set(viewHeight * 0.25, viewHeight * 0.25, 1);
+  }
+
+  function animate(now: number) {
+    if (!startTime) startTime = now;
+    const elapsed = (now - startTime) / 1000;
+    const motion = getWinterSceneMotion(elapsed, isHeating());
+    const fireStrength = Math.min(1, motion.fireStrength / 2.7);
+    glow.material.opacity = 0.36 + fireStrength * 0.58;
+    glow.scale.set(viewHeight * (0.2 + fireStrength * 0.14), viewHeight * (0.2 + fireStrength * 0.14), 1);
+    flames.forEach(({ sprite, material, baseX, width: flameWidth, height: flameHeight, phase, index }) => {
+      const flicker = elapsed * 8.4 + phase;
+      const flameMotion = getWinterFlameMotion(elapsed, isHeating(), index);
+      const scaledHeight = flameHeight * flameMotion.height;
+      const point = getWinterScenePoint(baseX, 0.625 - scaledHeight / 2, viewWidth, viewHeight);
+      const tongueLift = Math.sin(flicker * 0.64 + phase * 1.7) * scaledHeight * viewHeight * 0.045;
+      sprite.position.set(point.x + flameMotion.sway * viewWidth, point.y + tongueLift, 0.12);
+      sprite.scale.set(
+        flameWidth * viewWidth * flameMotion.width,
+        scaledHeight * viewHeight,
+        1
+      );
+      sprite.material.rotation = flameMotion.tilt;
+      material.opacity = flameMotion.opacity;
+    });
+
+    embers.forEach(({ mesh, material, index }) => {
+      const emberMotion = getWinterEmberMotion(elapsed, index, isHeating());
+      const point = getWinterScenePoint(0.322 + (index % 5) * 0.012 + emberMotion.drift, 0.594 - emberMotion.rise * 0.07, viewWidth, viewHeight);
+      mesh.position.set(point.x, point.y, 0.16);
+      mesh.scale.setScalar(emberMotion.size);
+      material.opacity = emberMotion.opacity;
+    });
+
+    smokePuffs.forEach(({ mesh, phase, drift }) => {
+      const progress = (motion.smokeOffset + phase) % 1;
+      const point = getWinterScenePoint(0.278 + Math.sin(elapsed * 1.1 + drift) * 0.006, 0.19 - progress * 0.17, viewWidth, viewHeight);
+      mesh.position.set(point.x, point.y, 0.1);
+      const puffMaterial = mesh.material as InstanceType<typeof THREE.MeshBasicMaterial>;
+      puffMaterial.opacity = 0.34 * (1 - progress);
+      mesh.scale.setScalar(0.55 + progress * 1.25);
+    });
+
+    flakes.forEach(({ mesh, material, normalizedX, phase }) => {
+      const snowfall = getWinterSnowfall(elapsed, phase, snowflakeCount);
+      const point = getWinterScenePoint(normalizedX + snowfall.drift, snowfall.normalizedY, viewWidth, viewHeight);
+      mesh.position.set(point.x, point.y, 0.14);
+      mesh.scale.setScalar(snowfall.size);
+      mesh.rotation.z = Math.sin(elapsed * 0.8 + phase * 2.17) * 0.22;
+      material.opacity = snowfall.opacity;
+    });
+
+    renderer.render(scene, camera);
+    frame = window.requestAnimationFrame(animate);
+  }
+
+  resize();
+  window.addEventListener("resize", resize);
+  const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(resize) : undefined;
+  observer?.observe(targetCanvas);
+  frame = window.requestAnimationFrame(animate);
+
+  return () => {
+    window.cancelAnimationFrame(frame);
+    window.removeEventListener("resize", resize);
+    observer?.disconnect();
+    glowTexture.dispose();
+    flameTextures.forEach((texture) => texture.dispose());
+    snowGeometry.dispose();
+    emberGeometry.dispose();
+    flames.forEach(({ material }) => material.dispose());
+    scene.traverse((object) => {
+      if (object instanceof THREE.Mesh) {
+        object.geometry.dispose();
+        const materials = Array.isArray(object.material) ? object.material : [object.material];
+        materials.forEach((material) => material.dispose());
+      }
+    });
+    renderer.dispose();
+  };
+}
 
 function createCurtainTexture() {
   const canvas = document.createElement("canvas");
@@ -89,8 +321,9 @@ function createCurtainTexture() {
   return canvas;
 }
 
-export function CurtainBrandHero({ className = "", onSecretLongPress }: { className?: string; onSecretLongPress?: () => void }) {
+export function CurtainBrandHero({ className = "", onSecretLongPress, winterScene = true }: { className?: string; onSecretLongPress?: () => void; winterScene?: boolean }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const useReferencePanel = winterScene && !className.split(/\s+/).includes("teacher-dashboard-curtain");
   const windActiveRef = useRef(false);
   const secretLongPressTimerRef = useRef<number | null>(null);
   const secretLongPressTriggeredRef = useRef(false);
@@ -106,6 +339,11 @@ export function CurtainBrandHero({ className = "", onSecretLongPress }: { classN
     async function startScene() {
       const THREE = await import("three");
       if (disposed) return;
+
+      if (winterScene) {
+        cleanup = createWinterScene(THREE, targetCanvas, () => windActiveRef.current, useReferencePanel);
+        return;
+      }
 
       const renderer = new THREE.WebGLRenderer({
         alpha: true,
@@ -402,7 +640,7 @@ export function CurtainBrandHero({ className = "", onSecretLongPress }: { classN
       disposed = true;
       cleanup?.();
     };
-  }, []);
+  }, [winterScene, useReferencePanel]);
 
   function setFanPressed(pressed: boolean) {
     windActiveRef.current = pressed;
@@ -427,7 +665,7 @@ export function CurtainBrandHero({ className = "", onSecretLongPress }: { classN
       secretLongPressTriggeredRef.current = true;
       navigator.vibrate?.(12);
       onSecretLongPress?.();
-        }, 1000);
+        }, WINTER_CALENDAR_LONG_PRESS_MS);
   }
 
   function handleFanPointerEnd(event?: PointerEvent<HTMLButtonElement>) {
@@ -440,10 +678,11 @@ export function CurtainBrandHero({ className = "", onSecretLongPress }: { classN
 
   useEffect(() => () => clearSecretLongPress(), []);
 
-  const rootClassName = ["curtain-brand-hero", className, windActive ? "wind-active" : ""].filter(Boolean).join(" ");
+  const rootClassName = ["curtain-brand-hero", winterScene ? "winter-scene" : "", className, windActive ? "wind-active" : ""].filter(Boolean).join(" ");
 
   return (
     <div className={rootClassName}>
+      {winterScene && <img className={useReferencePanel ? "winter-cabin-backdrop winter-reference-card" : "winter-cabin-backdrop"} src={useReferencePanel ? "/winter-reference-card-v13.png" : "/winter-cabin-diorama-v8.png"} alt="" aria-hidden="true" />}
       <canvas ref={canvasRef} className="curtain-brand-canvas" aria-hidden="true" />
       <button
         type="button"
@@ -452,9 +691,9 @@ export function CurtainBrandHero({ className = "", onSecretLongPress }: { classN
         onPointerUp={handleFanPointerEnd}
         onPointerCancel={() => handleFanPointerEnd()}
         onPointerLeave={() => handleFanPointerEnd()}
-        aria-label="长按小风扇给 QULEDA 幕布吹风"
+        aria-label={winterScene ? "长按，赴一场炉边暖冬，进入个人日历" : "长按小风扇给 QULEDA 幕布吹风"}
       >
-        <span>长按一下 夏日清凉</span>
+        <span>{winterScene ? "长按，赴一场炉边暖冬" : "长按一下 夏日清凉"}</span>
       </button>
     </div>
   );

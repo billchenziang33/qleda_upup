@@ -10,3 +10,12 @@ apps/api/data/uploads/
 apps/api/data/exports/
 .DS_Store
 Thumbs.db
+apps/api/data/
+*.pem
+*.key
+.env.*
+!.env.example
+qleda_task_archive_auto/
+.archive-local/
+*.tsbuildinfo
+*.log

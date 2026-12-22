@@ -1,0 +1,4 @@
+releases/web-20261211/** -text
+apps/web/public/** -text
+apps/api/src/** -text
+*.ttf -text

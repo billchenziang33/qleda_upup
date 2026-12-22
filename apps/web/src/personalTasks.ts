@@ -2,6 +2,8 @@ import {
   createPersonalTask as createPersonalTaskRequest,
   deletePersonalTask as deletePersonalTaskRequest,
   getPersonalTasks,
+  getPersonalTasksInRange,
+  getPersonalTestTasks,
   updatePersonalTask as updatePersonalTaskRequest
 } from "./api";
 import type { PersonalCalendarOwnerId } from "./personalCalendarOwners";
@@ -27,6 +29,7 @@ export interface PersonalTestSubtask {
   testTaskId: string;
   title: string;
   completed: boolean;
+  date: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -115,6 +118,14 @@ export function getPersonalTaskCategory(task: Pick<PersonalTask, "title" | "cate
 
 export function loadCalendarTasks(month: string, ownerId: PersonalCalendarOwnerId = "bill") {
   return getPersonalTasks(month, "calendar", ownerId);
+}
+
+export function loadCalendarTasksInRange(startDate: string, endDate: string, ownerId: PersonalCalendarOwnerId = "bill") {
+  return getPersonalTasksInRange(startDate, endDate, ownerId);
+}
+
+export function loadSemesterTestTasks(months: string[], ownerId: PersonalCalendarOwnerId = "bill", fromDate?: string) {
+  return getPersonalTestTasks(months, ownerId, fromDate);
 }
 
 export function loadPriorityTasks(ownerId: PersonalCalendarOwnerId = "bill", signal?: AbortSignal) {

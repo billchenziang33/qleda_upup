@@ -1,7 +1,7 @@
 import { ArrowLeft, Check, Plus, Trash2, X } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
-import { deletePersonalTask, getPersonalTaskCategory, loadCalendarTasks, type PersonalTask } from "./personalTasks";
-import { createTestSubtask, deleteTestSubtask, loadTestSubtasks, updateTestSubtask, type TestSubtask } from "./testSubtasks";
+import { deletePersonalTask, getLocalDateKey, getPersonalTaskCategory, loadSemesterTestTasks, type PersonalTask } from "./personalTasks";
+import { createTestSubtask, deleteTestSubtask, loadTestSubtasksBatch, updateTestSubtask, type TestSubtask } from "./testSubtasks";
 import type { PersonalCalendarOwnerId } from "./personalCalendarOwners";
 
 const semesterMonths = ["2026-09", "2026-10", "2026-11", "2026-12"];
@@ -15,6 +15,7 @@ export function TestSchedulePage({ onBack, ownerId, ownerName }: { onBack: () =>
   const [error, setError] = useState("");
   const [addingForTest, setAddingForTest] = useState<string | null>(null);
   const [newSubtaskTitle, setNewSubtaskTitle] = useState("");
+  const [newSubtaskDate, setNewSubtaskDate] = useState("");
   const [isSaving, setIsSaving] = useState(false);
   const [deleteCandidate, setDeleteCandidate] = useState<PersonalTask | null>(null);
   const [isDeletingTask, setIsDeletingTask] = useState(false);
@@ -25,16 +26,17 @@ export function TestSchedulePage({ onBack, ownerId, ownerName }: { onBack: () =>
       setIsLoading(true);
       setError("");
       try {
-        const monthlyTasks = await Promise.all(semesterMonths.map((month) => loadCalendarTasks(month, ownerId)));
+        const today = getLocalDateKey();
+        const semesterTasks = await loadSemesterTestTasks(semesterMonths, ownerId, today);
         const uniqueTasks = new Map<string, PersonalTask>();
-        monthlyTasks.flat().forEach((task) => {
-          if (!task.isPriority && getPersonalTaskCategory(task) === "test") uniqueTasks.set(task.id, task);
+        semesterTasks.forEach((task) => {
+          if (!task.isPriority && task.date >= today && getPersonalTaskCategory(task) === "test") uniqueTasks.set(task.id, task);
         });
         const tests = [...uniqueTasks.values()].sort((left, right) => left.date.localeCompare(right.date) || left.title.localeCompare(right.title));
-        const loadedSubtasks = await Promise.all(tests.map(async (test) => [test.id, await loadTestSubtasks(test.id, ownerId)] as const));
+        const loadedSubtasks = tests.length ? await loadTestSubtasksBatch(tests.map((test) => test.id), ownerId) : {};
         if (cancelled) return;
         setCalendarTasks(tests);
-        setSubtasks(Object.fromEntries(loadedSubtasks));
+        setSubtasks(loadedSubtasks);
       } catch {
         if (!cancelled) setError("Test Schedule could not be loaded. Please try again.");
       } finally {
@@ -49,13 +51,14 @@ export function TestSchedulePage({ onBack, ownerId, ownerName }: { onBack: () =>
 
   async function submitSubtask(testTaskId: string) {
     const title = newSubtaskTitle.trim();
-    if (!title) return;
+    if (!title || !newSubtaskDate) return;
     setIsSaving(true);
     setError("");
     try {
-      const saved = await createTestSubtask(testTaskId, title, ownerId);
+      const saved = await createTestSubtask(testTaskId, title, newSubtaskDate, ownerId);
       setSubtasks((current) => ({ ...current, [testTaskId]: [...(current[testTaskId] ?? []), saved] }));
       setNewSubtaskTitle("");
+      setNewSubtaskDate("");
       setAddingForTest(null);
     } catch {
       setError("The subtask could not be saved.");
@@ -136,14 +139,16 @@ export function TestSchedulePage({ onBack, ownerId, ownerName }: { onBack: () =>
           {(subtasks[testTask.id] ?? []).map((subtask) => <div key={subtask.id} className={`test-subtask-row${subtask.completed ? " is-complete" : ""}`}>
             <button type="button" className="test-subtask-check" onClick={() => void toggleSubtask(testTask.id, subtask)} aria-label={`${subtask.completed ? "Mark incomplete" : "Mark complete"}: ${subtask.title}`}>{subtask.completed ? <Check size={15} /> : null}</button>
             <span>{subtask.title}</span>
+            {subtask.date ? <time>{subtask.date}</time> : null}
             <button type="button" className="test-subtask-delete" onClick={() => void removeSubtask(testTask.id, subtask)} aria-label={`Delete subtask ${subtask.title}`}><Trash2 size={14} /></button>
           </div>)}
         </div>
         {addingForTest === testTask.id ? <div className="test-subtask-add-form">
-          <input autoFocus value={newSubtaskTitle} placeholder="Add a preparation task" onChange={(event) => setNewSubtaskTitle(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); void submitSubtask(testTask.id); } }} />
-          <button type="button" className="submit-button test-subtask-save" onClick={() => void submitSubtask(testTask.id)} disabled={isSaving || !newSubtaskTitle.trim()}>Save</button>
-          <button type="button" className="test-subtask-cancel" onClick={() => { setAddingForTest(null); setNewSubtaskTitle(""); }} aria-label="Cancel add subtask"><X size={16} /></button>
-        </div> : <button type="button" className="test-subtask-add-button" onClick={() => { setAddingForTest(testTask.id); setNewSubtaskTitle(""); }}><Plus size={15} />Add subtask</button>}
+          <input autoFocus aria-label="Subtask title" value={newSubtaskTitle} placeholder="Add a preparation task" onChange={(event) => setNewSubtaskTitle(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); void submitSubtask(testTask.id); } }} />
+          <input type="date" value={newSubtaskDate} aria-label="Subtask date" onChange={(event) => setNewSubtaskDate(event.target.value)} />
+          <button type="button" className="submit-button test-subtask-save" onClick={() => void submitSubtask(testTask.id)} disabled={isSaving || !newSubtaskTitle.trim() || !newSubtaskDate}>Save</button>
+          <button type="button" className="test-subtask-cancel" onClick={() => { setAddingForTest(null); setNewSubtaskTitle(""); setNewSubtaskDate(""); }} aria-label="Cancel add subtask"><X size={16} /></button>
+        </div> : <button type="button" className="test-subtask-add-button" onClick={() => { setAddingForTest(testTask.id); setNewSubtaskTitle(""); setNewSubtaskDate(""); }}><Plus size={15} />Add subtask</button>}
       </article>)}
     </section>
     {deleteCandidate ? <div className="modal-backdrop" role="presentation" onClick={() => !isDeletingTask && setDeleteCandidate(null)}>

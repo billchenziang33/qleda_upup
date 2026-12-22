@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 
 const root = new URL("./", import.meta.url);
-const [page, calendar, priority, editor, styles, hero, app, schedule, subtasks, selector, owners] = await Promise.all([
+const [page, calendar, priority, editor, styles, hero, app, schedule, subtasks, owners] = await Promise.all([
   readFile(new URL("./PersonalWorkspacePage.tsx", root), "utf8"),
   readFile(new URL("./PersonalCalendarPlanner.tsx", root), "utf8"),
   readFile(new URL("./PriorityTodoPanel.tsx", root), "utf8"),
@@ -13,7 +13,6 @@ const [page, calendar, priority, editor, styles, hero, app, schedule, subtasks, 
   readFile(new URL("./App.tsx", root), "utf8"),
   readFile(new URL("./TestSchedulePage.tsx", root), "utf8"),
   readFile(new URL("./testSubtasks.ts", root), "utf8"),
-  readFile(new URL("./PersonalCalendarSelector.tsx", root), "utf8"),
   readFile(new URL("./personalCalendarOwners.ts", root), "utf8")
 ]);
 
@@ -76,14 +75,15 @@ test("personal workspace keeps calendar, priorities, and responsive styling sepa
   assert.match(schedule, /deletePersonalTask/);
   assert.match(schedule, /delete-test-task/);
   assert.match(schedule, /Confirm delete/);
-  assert.match(subtasks, /loadTestSubtasks/);
-  assert.match(selector, /Choose a calendar/);
-  assert.match(selector, /onSelect/);
-  assert.match(owners, /Bill/);
-  assert.match(owners, /Kevin/);
-  assert.match(owners, /Lan/);
-  assert.match(owners, /Monica/);
-  assert.match(styles, /\.personal-owner-selector-grid/);
+  assert.match(subtasks, /loadTestSubtasksBatch/);
+  assert.match(schedule, /loadTestSubtasksBatch\(tests\.map\(\(test\) => test\.id\), ownerId\)/);
+  assert.match(page, /if \(!isTestScheduleView\) void refresh\(weekStart\)/);
+  assert.match(owners, /id: "bill", name: "Bill"/);
+  assert.doesNotMatch(owners, /Kevin|Lan|Monica/);
+  assert.match(owners, /\?\? personalCalendarOwners\[0\]/);
+  assert.doesNotMatch(app, /PersonalCalendarSelector|owner-selector/);
+  assert.doesNotMatch(app, /VITE_BILL_CALENDAR_PASSWORD/);
+  assert.doesNotMatch(styles, /personal-owner-selector|personal-owner-password/);
 });
 
 test("fan long press has a single one-second secret entry without removing wind controls", () => {
@@ -94,22 +94,47 @@ test("fan long press has a single one-second secret entry without removing wind 
   assert.match(hero, /onPointerCancel/);
   assert.match(hero, /setFanPressed\(true\)/);
   assert.match(hero, /setFanPressed\(false\)/);
-  assert.match(app, /PersonalCalendarSelector/);
-  assert.match(app, /owner-selector/);
+  assert.equal((app.match(/\?personal=1&owner=bill/g) ?? []).length, 2);
 });
 
-test("Bill calendar requires a password before the owner route is opened", () => {
-  assert.match(selector, /bill-calendar-password/);
-  assert.match(selector, /type="password"/);
-  assert.match(selector, /Bill 日历需要密码/);
-  assert.match(selector, /VITE_BILL_CALENDAR_PASSWORD/);
-});
-
-test("calendar refresh keeps month-based reads for the visible three-week calendar", async () => {
+test("calendar refresh uses one bounded date read and keeps the legacy month API", async () => {
   const api = await readFile(new URL("./api.ts", root), "utf8");
   const tasks = await readFile(new URL("./personalTasks.ts", root), "utf8");
-  assert.doesNotMatch(api, /getPersonalTasksInRange/);
+  assert.match(api, /getPersonalTasksInRange\(startDate: string, endDate: string/);
   assert.match(api, /getPersonalTasks\(month\?: string, scope/);
-  assert.match(tasks, /loadCalendarTasks\(month/);
-  assert.match(page, /getMonthKeysForDates\(getThreeWeekDates/);
+  assert.match(tasks, /loadCalendarTasksInRange\(startDate: string, endDate: string/);
+  assert.match(page, /loadCalendarTasksInRange\(dates\[0\], dates\[dates\.length - 1\]/);
+  assert.doesNotMatch(page, /getMonthKeysForDates\(getThreeWeekDates/);
+});
+
+test("manual task refresh shows a transient success or failure indicator beside the button", () => {
+  assert.match(page, /refresh\(weekStart, true\)/);
+  assert.match(page, /setRefreshResult\("success"\)/);
+  assert.match(page, /setRefreshResult\("failure"\)/);
+  assert.match(page, /personal-refresh-result/);
+  assert.match(page, /Check size=\{18\}/);
+  assert.match(page, /<X size=\{18\}/);
+  assert.match(page, /setTimeout\([\s\S]*?10000\)/);
+  assert.match(styles, /\.personal-refresh-result\.is-success/);
+  assert.match(styles, /\.personal-refresh-result\.is-failure/);
+});
+
+test("Test Schedule subtasks require a date and send it with the selected calendar owner", async () => {
+  const api = await readFile(new URL("./api.ts", root), "utf8");
+  assert.match(schedule, /newSubtaskDate/);
+  assert.match(schedule, /type="date"/);
+  assert.match(schedule, /disabled=\{isSaving \|\| !newSubtaskTitle\.trim\(\) \|\| !newSubtaskDate\}/);
+  assert.match(schedule, /createTestSubtask\(testTaskId, title, newSubtaskDate, ownerId\)/);
+  assert.match(schedule, /subtask\.date \? <time>/);
+  assert.match(api, /createPersonalTestSubtask\(input: \{ testTaskId: string; title: string; date: string \}/);
+  assert.match(api, /JSON\.stringify\(\{ \.\.\.input, owner: ownerId \}\)/);
+});
+
+test("Test Schedule batches subtask reads and skips unused workspace reads", async () => {
+  const api = await readFile(new URL("./api.ts", root), "utf8");
+  assert.match(api, /getPersonalTestSubtasksBatch\(testTaskIds: string\[\]/);
+  assert.match(api, /new URLSearchParams\(\{ testTaskIds: testTaskIds\.join\(","\), owner: ownerId \}\)/);
+  assert.match(schedule, /loadTestSubtasksBatch\(tests\.map\(\(test\) => test\.id\), ownerId\)/);
+  assert.doesNotMatch(schedule, /Promise\.all\(tests\.map/);
+  assert.match(page, /if \(!isTestScheduleView\) void refresh\(weekStart\)/);
 });

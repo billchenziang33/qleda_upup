@@ -3,8 +3,11 @@ import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import mysql, { type Pool, type RowDataPacket } from "mysql2/promise";
 import initSqlJs, { type Database, type SqlJsStatic } from "sql.js";
+import { observeSql } from "./resource-metrics.js";
+import { createReadSingleFlight } from "./read-single-flight.js";
 
 export type RowValue = string | number | null;
+export type DatabaseStatement = { sql: string; params?: RowValue[] };
 
 const databasePath = fileURLToPath(new URL("../data/qleda.sqlite", import.meta.url));
 const localWasmPath = fileURLToPath(new URL("../node_modules/sql.js/dist/sql-wasm.wasm", import.meta.url));
@@ -18,6 +21,7 @@ let sqliteDatabasePromise: Promise<Database> | null = null;
 let mysqlPool: Pool | null = null;
 let schemaReady = false;
 let schemaReadyPromise: Promise<void> | null = null;
+const pendingReads = createReadSingleFlight();
 
 async function loadRuntime() {
   if (!sqlRuntime) {
@@ -280,8 +284,8 @@ const mysqlStatements = [
     status VARCHAR(40) NOT NULL,
     pinned TINYINT NOT NULL DEFAULT 0,
     score VARCHAR(120),
-    teacherComment TEXT,
-    assistantNote TEXT,
+    teacherComment TEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci,
+    assistantNote TEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci,
     createdAt VARCHAR(40) NOT NULL,
     updatedAt VARCHAR(40) NOT NULL,
     INDEX idx_tasks_student (studentId),
@@ -364,7 +368,7 @@ const mysqlStatements = [
     studentId VARCHAR(80) NOT NULL,
     columnKey VARCHAR(80) NOT NULL,
     checked TINYINT NOT NULL DEFAULT 0,
-    note TEXT NOT NULL,
+    note TEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NOT NULL,
     createdAt VARCHAR(40) NOT NULL,
     updatedAt VARCHAR(40) NOT NULL,
     UNIQUE KEY uniq_daily_check_entry (dateKey, teacherId, className, studentId, columnKey),
@@ -376,7 +380,7 @@ const mysqlStatements = [
     teacherId VARCHAR(80) NOT NULL,
     className VARCHAR(255) NOT NULL,
     columnKey VARCHAR(80) NOT NULL,
-    note TEXT NOT NULL,
+    note TEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NOT NULL,
     createdAt VARCHAR(40) NOT NULL,
     updatedAt VARCHAR(40) NOT NULL,
     UNIQUE KEY uniq_daily_check_task_note (dateKey, teacherId, className, columnKey),
@@ -415,47 +419,62 @@ const mysqlStatements = [
   )`
 ];
 
-async function ensureMysqlColumn(pool: Pool, table: string, column: string, definition: string) {
-  const [rows] = await pool.execute<RowDataPacket[]>(
-    `SELECT COUNT(*) AS count
-     FROM information_schema.COLUMNS
-     WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ?`,
-    [table, column]
-  );
-  if (Number(rows[0]?.count ?? 0) === 0) {
-    await pool.execute(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
-  }
-}
-
-async function ensureMysqlIndex(pool: Pool, table: string, indexName: string, columns: string) {
-  const [rows] = await pool.execute<RowDataPacket[]>(
-    `SELECT COUNT(*) AS count
-     FROM information_schema.STATISTICS
-     WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND INDEX_NAME = ?`,
-    [table, indexName]
-  );
-  if (Number(rows[0]?.count ?? 0) === 0) {
-    await pool.execute(`ALTER TABLE ${table} ADD INDEX ${indexName} (${columns})`);
-  }
-}
-
 async function mysqlMigrations(pool: Pool) {
-  await ensureMysqlColumn(pool, "task_files", "fileData", "LONGTEXT");
-  await ensureMysqlColumn(pool, "task_files", "fileSize", "BIGINT");
-  await ensureMysqlColumn(pool, "shared_files", "fileData", "LONGTEXT");
-  await ensureMysqlColumn(pool, "shared_files", "fileSize", "BIGINT");
-  await ensureMysqlColumn(pool, "personal_tasks", "isPriority", "TINYINT NOT NULL DEFAULT 0");
-  await ensureMysqlColumn(pool, "personal_tasks", "category", "VARCHAR(30) NULL");
-  await pool.execute("UPDATE personal_tasks SET ownerId = ? WHERE ownerId = ?", ["bill", "personal_workspace_owner_v1"]);
-  await pool.execute("UPDATE personal_test_subtasks SET ownerId = ? WHERE ownerId = ?", ["bill", "personal_workspace_owner_v1"]);
-  await ensureMysqlIndex(pool, "tasks", "idx_tasks_status_due", "status, dueDate");
-  await ensureMysqlIndex(pool, "task_files", "idx_task_files_task_role_type", "taskId, uploaderRole, fileType");
-  await ensureMysqlIndex(pool, "audit_logs", "idx_audit_logs_entity", "entityType, entityId");
+  const columns = [
+    ["task_files", "fileData", "LONGTEXT"], ["task_files", "fileSize", "BIGINT"],
+    ["shared_files", "fileData", "LONGTEXT"], ["shared_files", "fileSize", "BIGINT"],
+    ["personal_tasks", "isPriority", "TINYINT NOT NULL DEFAULT 0"], ["personal_tasks", "category", "VARCHAR(30) NULL"]
+  ];
+  const [metadataRows] = await pool.execute<RowDataPacket[]>(
+    `SELECT 'column' AS metadata_type, TABLE_NAME AS table_name, COLUMN_NAME AS item_name, NULL AS item_count
+     FROM information_schema.COLUMNS
+     WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME IN ('task_files', 'shared_files', 'personal_tasks')
+     UNION ALL
+     SELECT DISTINCT 'index', TABLE_NAME, INDEX_NAME, NULL
+     FROM information_schema.STATISTICS
+     WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME IN ('tasks', 'task_files', 'audit_logs')
+     UNION ALL SELECT 'count', 'users', NULL, COUNT(*) FROM users
+     UNION ALL SELECT 'count', 'personal_tasks', NULL, COUNT(*) FROM personal_tasks WHERE ownerId = ?
+     UNION ALL SELECT 'count', 'personal_test_subtasks', NULL, COUNT(*) FROM personal_test_subtasks WHERE ownerId = ?`,
+    ["personal_workspace_owner_v1", "personal_workspace_owner_v1"]
+  );
+  const columnRows = metadataRows
+    .filter((row) => row.metadata_type === "column")
+    .map((row) => ({ TABLE_NAME: row.table_name, COLUMN_NAME: row.item_name }));
+  const indexRows = metadataRows
+    .filter((row) => row.metadata_type === "index")
+    .map((row) => ({ TABLE_NAME: row.table_name, INDEX_NAME: row.item_name }));
+  const legacyRows = metadataRows
+    .filter((row) => row.metadata_type === "count")
+    .map((row) => ({ table_name: row.table_name, legacy_count: Number(row.item_count) }));
+  const existingColumns = new Set(columnRows.map((row) => `${row.TABLE_NAME}.${row.COLUMN_NAME}`));
+  for (const [table, column, definition] of columns) {
+    if (!existingColumns.has(`${table}.${column}`)) await pool.execute(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+  }
+  for (const table of ["personal_tasks", "personal_test_subtasks"]) {
+    if (legacyRows.some((row) => row.table_name === table && Number(row.legacy_count) > 0)) {
+      await pool.execute(`UPDATE ${table} SET ownerId = ? WHERE ownerId = ?`, ["bill", "personal_workspace_owner_v1"]);
+    }
+  }
+  const indexes = [
+    ["tasks", "idx_tasks_status_due", "status, dueDate"],
+    ["task_files", "idx_task_files_task_role_type", "taskId, uploaderRole, fileType"],
+    ["audit_logs", "idx_audit_logs_entity", "entityType, entityId"]
+  ];
+  const existingIndexes = new Set(indexRows.map((row) => `${row.TABLE_NAME}.${row.INDEX_NAME}`));
+  for (const [table, index, definition] of indexes) {
+    if (!existingIndexes.has(`${table}.${index}`)) await pool.execute(`ALTER TABLE ${table} ADD INDEX ${index} (${definition})`);
+  }
+  return Number(legacyRows.find((row) => row.table_name === "users")?.legacy_count ?? 0);
 }
 
-async function seedIfEmpty(query: (sql: string, params?: RowValue[]) => Promise<unknown[]>, exec: (sql: string, params?: RowValue[]) => Promise<void>) {
-  const count = (await query("SELECT COUNT(*) AS count FROM users"))[0] as { count: number } | undefined;
-  if (Number(count?.count ?? 0) > 0) return;
+async function seedIfEmpty(
+  query: (sql: string, params?: RowValue[]) => Promise<unknown[]>,
+  exec: (sql: string, params?: RowValue[]) => Promise<void>,
+  knownUserCount?: number
+) {
+  const count = knownUserCount ?? Number(((await query("SELECT COUNT(*) AS count FROM users"))[0] as { count: number } | undefined)?.count ?? 0);
+  if (count > 0) return;
 
   const createdAt = now();
   await exec(
@@ -533,28 +552,38 @@ async function getSqliteDatabase() {
 }
 
 async function getMysqlPool() {
-  if (mysqlPool) return mysqlPool;
-
-  mysqlPool = process.env.DATABASE_URL
-    ? mysql.createPool(process.env.DATABASE_URL)
-    : mysql.createPool({
+  if (!mysqlPool) {
+    const poolOptions = process.env.DATABASE_URL
+      ? { uri: process.env.DATABASE_URL }
+      : {
         host: process.env.MYSQL_HOST,
         port: Number(process.env.MYSQL_PORT ?? 3306),
         user: process.env.MYSQL_USER,
         password: process.env.MYSQL_PASSWORD,
-        database: process.env.MYSQL_DATABASE,
-        waitForConnections: true,
-        connectionLimit: 10,
-        namedPlaceholders: false
-      });
+        database: process.env.MYSQL_DATABASE
+      };
+    mysqlPool = mysql.createPool({
+      ...poolOptions,
+      waitForConnections: true,
+      connectionLimit: 10,
+      maxIdle: 2,
+      idleTimeout: 60_000,
+      namedPlaceholders: false
+    });
 
+  }
   if (!schemaReady) {
     if (!schemaReadyPromise) {
       schemaReadyPromise = (async () => {
-        for (const statement of mysqlStatements) {
-          await mysqlPool!.execute(statement);
+        const tables = mysqlStatements.map((statement) => /CREATE TABLE IF NOT EXISTS (\w+)/.exec(statement)![1]);
+        const [tableRows] = await mysqlPool!.execute<RowDataPacket[]>(
+          `SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME IN (${tables.map(() => "?").join(",")})`, tables
+        );
+        const existingTables = new Set(tableRows.map((row) => row.TABLE_NAME));
+        for (const [index, statement] of mysqlStatements.entries()) {
+          if (!existingTables.has(tables[index])) await mysqlPool!.execute(statement);
         }
-        await mysqlMigrations(mysqlPool!);
+        const userCount = await mysqlMigrations(mysqlPool!);
         await seedIfEmpty(
           async (sql, params = []) => {
             const [rows] = await mysqlPool!.execute<RowDataPacket[]>(sql, params);
@@ -562,7 +591,8 @@ async function getMysqlPool() {
           },
           async (sql, params = []) => {
             await mysqlPool!.execute(sql, params);
-          }
+          },
+          userCount
         );
         schemaReady = true;
       })().catch((error) => {
@@ -582,14 +612,19 @@ export async function getDatabase() {
 }
 
 export async function all<T>(sql: string, params: RowValue[] = []) {
-  if (useMysql) {
-    const pool = await getMysqlPool();
-    const [rows] = await pool.execute<RowDataPacket[]>(sql, params);
-    return rows as T[];
-  }
-
-  const db = await getSqliteDatabase();
-  return mapSqliteRows<T>(db.exec(sql, params));
+  const operation = () => observeSql(async () => {
+    if (useMysql) {
+      const pool = await getMysqlPool();
+      const [rows] = await pool.execute<RowDataPacket[]>(sql, params);
+      return rows as T[];
+    }
+    const db = await getSqliteDatabase();
+    return mapSqliteRows<T>(db.exec(sql, params));
+  });
+  const shareable = /^\s*SELECT\b/i.test(sql) && !/\b(FOR\s+UPDATE|LOCK\s+IN\s+SHARE\s+MODE|GET_LOCK|RELEASE_LOCK|SLEEP|RAND|UUID)\b/i.test(sql);
+  const rows = shareable ? await pendingReads.read(JSON.stringify([sql, params]), operation) : await operation();
+  // Separate objects: one handler reverses chat messages and other handlers map rows.
+  return rows.map((row) => Object.assign({}, row));
 }
 
 export async function get<T>(sql: string, params: RowValue[] = []) {
@@ -597,15 +632,70 @@ export async function get<T>(sql: string, params: RowValue[] = []) {
 }
 
 export async function run(sql: string, params: RowValue[] = []) {
-  if (useMysql) {
-    const pool = await getMysqlPool();
-    await pool.execute(sql, params);
-    return;
+  pendingReads.invalidate();
+  try {
+    return await observeSql(async () => {
+      if (useMysql) {
+        const pool = await getMysqlPool();
+        await pool.execute(sql, params);
+        return;
+      }
+      const db = await getSqliteDatabase();
+      db.run(sql, params);
+      saveSqliteDatabase();
+    });
+  } finally {
+    pendingReads.invalidate();
   }
+}
 
-  const db = await getSqliteDatabase();
-  db.run(sql, params);
-  saveSqliteDatabase();
+export async function runTransaction(statements: DatabaseStatement[]) {
+  if (statements.length === 0) return;
+  pendingReads.invalidate();
+  try {
+    await observeSql(async () => {
+      if (useMysql) {
+        const pool = await getMysqlPool();
+        const connection = await pool.getConnection();
+        let transactionStarted = false;
+        try {
+          await connection.beginTransaction();
+          transactionStarted = true;
+          for (const statement of statements) {
+            await observeSql(async () => {
+              await connection.execute(statement.sql, statement.params ?? []);
+            });
+          }
+          await connection.commit();
+        } catch (error) {
+          if (transactionStarted) {
+            try {
+              await connection.rollback();
+            } catch {
+              // Preserve the original query/commit failure.
+            }
+          }
+          throw error;
+        } finally {
+          connection.release();
+        }
+        return;
+      }
+
+      const db = await getSqliteDatabase();
+      db.run("BEGIN TRANSACTION");
+      try {
+        for (const statement of statements) db.run(statement.sql, statement.params ?? []);
+        db.run("COMMIT");
+        saveSqliteDatabase();
+      } catch (error) {
+        db.run("ROLLBACK");
+        throw error;
+      }
+    });
+  } finally {
+    pendingReads.invalidate();
+  }
 }
 
 export function createId(prefix: string) {

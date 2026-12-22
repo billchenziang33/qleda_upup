@@ -1,6 +1,8 @@
 node_modules
 apps/*/node_modules
 apps/*/dist
+apps/api/data
+apps/api/data/**
 .git
 .idea
 dev.out.log

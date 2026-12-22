@@ -5,7 +5,7 @@ import { PersonalTaskEditor } from "./PersonalTaskEditor";
 import { PriorityTodoPanel } from "./PriorityTodoPanel";
 import { TestSchedulePage } from "./TestSchedulePage";
 import type { PersonalCalendarOwnerId } from "./personalCalendarOwners";
-import { createPersonalTask, deletePersonalTask, getLocalDateKey, getMondayDateKey, getMonthKeysForDates, getPersonalTaskCategory, getThreeWeekDates, loadCalendarTasks, loadPriorityTasks, shiftDateKey, updatePersonalTask, type PersonalTask, type PersonalTaskDraft, type PersonalTaskCategory } from "./personalTasks";
+import { createPersonalTask, deletePersonalTask, getLocalDateKey, getMondayDateKey, getPersonalTaskCategory, getThreeWeekDates, loadCalendarTasksInRange, loadPriorityTasks, shiftDateKey, updatePersonalTask, type PersonalTask, type PersonalTaskDraft, type PersonalTaskCategory } from "./personalTasks";
 
 const categoryLabels: Record<PersonalTaskCategory, string> = {
   class: "Class",
@@ -20,6 +20,7 @@ export function PersonalWorkspacePage({ onExit, ownerId, ownerName }: { onExit: 
   const [calendarTasks, setCalendarTasks] = useState<PersonalTask[]>([]);
   const [priorityTasks, setPriorityTasks] = useState<PersonalTask[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [refreshResult, setRefreshResult] = useState<"success" | "failure" | null>(null);
   const [isSaving, setIsSaving] = useState(false);
   const [error, setError] = useState("");
   const [editorDate, setEditorDate] = useState<string | null>(null);
@@ -28,27 +29,36 @@ export function PersonalWorkspacePage({ onExit, ownerId, ownerName }: { onExit: 
   const [dayDetailsDate, setDayDetailsDate] = useState<string | null>(null);
   const [deleteCandidate, setDeleteCandidate] = useState<PersonalTask | null>(null);
   const [isDeletingTask, setIsDeletingTask] = useState(false);
-  const refresh = useCallback(async (nextWeekStart: string) => {
+  const refresh = useCallback(async (nextWeekStart: string, showResult = false) => {
+    if (showResult) setRefreshResult(null);
     setIsLoading(true);
     setError("");
     try {
-      const months = getMonthKeysForDates(getThreeWeekDates(nextWeekStart));
-      const [calendarTaskGroups, nextPriorityTasks] = await Promise.all([
-        Promise.all(months.map((month) => loadCalendarTasks(month, ownerId))),
+      const dates = getThreeWeekDates(nextWeekStart);
+      const [nextCalendarTasks, nextPriorityTasks] = await Promise.all([
+        loadCalendarTasksInRange(dates[0], dates[dates.length - 1], ownerId),
         loadPriorityTasks(ownerId)
       ]);
-      setCalendarTasks(calendarTaskGroups.flat());
+      setCalendarTasks(nextCalendarTasks);
       setPriorityTasks(nextPriorityTasks);
+      if (showResult) setRefreshResult("success");
     } catch {
       setError("Personal tasks could not be loaded. Please try again.");
+      if (showResult) setRefreshResult("failure");
     } finally {
       setIsLoading(false);
     }
   }, [ownerId]);
 
   useEffect(() => {
-    void refresh(weekStart);
-  }, [weekStart, refresh]);
+    if (!refreshResult) return;
+    const timeoutId = window.setTimeout(() => setRefreshResult(null), 10000);
+    return () => window.clearTimeout(timeoutId);
+  }, [refreshResult]);
+
+  useEffect(() => {
+    if (!isTestScheduleView) void refresh(weekStart);
+  }, [weekStart, refresh, isTestScheduleView]);
 
   function openCreate(date: string, isPriority = false) { setEditingTask(null); setEditorDate(date); setEditorIsPriority(isPriority); setIsEditorOpen(true); }
   function openEdit(task: PersonalTask) { setEditingTask(task); setEditorDate(task.date); setEditorIsPriority(task.isPriority); setIsEditorOpen(true); }
@@ -125,11 +135,16 @@ export function PersonalWorkspacePage({ onExit, ownerId, ownerName }: { onExit: 
     <header className="personal-workspace-header">
       <button type="button" className="portal-return-button" onClick={onExit}><ArrowLeft size={16} />Back to dashboard</button>
       <div className="personal-workspace-title-group"><div><span>{ownerName} · Private QLEDA Workspace</span><h1>Personal workspace</h1></div><button type="button" className="personal-test-schedule-button" onClick={() => { window.location.href = `?personal=1&owner=${ownerId}&view=test-schedule`; }}>Test Schedule</button></div>
-      <button type="button" className="personal-refresh-button" onClick={() => void refresh(weekStart)} disabled={isLoading} aria-label="点击以刷新 Task" title="点击以刷新 Task">
-        <span>点击以刷新 Task</span>
-        <CalendarDays size={24} />
-        {isLoading ? <RefreshCw className="personal-refresh-spinner" size={14} aria-hidden="true" /> : null}
-      </button>
+      <div className="personal-refresh-controls">
+        {refreshResult ? <span className={`personal-refresh-result is-${refreshResult}`} role="status" aria-label={refreshResult === "success" ? "Task 刷新成功" : "Task 刷新失败"} title={refreshResult === "success" ? "Task 刷新成功" : "Task 刷新失败"}>
+          {refreshResult === "success" ? <Check size={18} aria-hidden="true" /> : <X size={18} aria-hidden="true" />}
+        </span> : null}
+        <button type="button" className="personal-refresh-button" onClick={() => void refresh(weekStart, true)} disabled={isLoading} aria-label="点击以刷新 Task" title="点击以刷新 Task">
+          <span>点击以刷新 Task</span>
+          <CalendarDays size={24} />
+          {isLoading ? <RefreshCw className="personal-refresh-spinner" size={14} aria-hidden="true" /> : null}
+        </button>
+      </div>
     </header>
     {error ? <p className="personal-workspace-error">{error}</p> : null}
     <div className="personal-workspace-grid">

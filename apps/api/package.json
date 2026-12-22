@@ -12,6 +12,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
+    "@cloudbase/node-sdk": "3.18.3",
     "@types/pdfkit": "^0.17.6",
     "@types/sql.js": "^1.4.11",
     "cors": "^2.8.5",

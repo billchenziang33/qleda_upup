@@ -51,7 +51,7 @@ import {
   uploadTaskFile
 } from "./api";
 import { CurtainBrandHero } from "./CurtainBrandHero";
-import { PersonalCalendarSelector } from "./PersonalCalendarSelector";
+import { PdfPreview } from "./PdfPreview";
 import { PersonalWorkspacePage } from "./PersonalWorkspacePage";
 import { getPersonalCalendarOwner } from "./personalCalendarOwners";
 import type {
@@ -1732,12 +1732,13 @@ function App() {
   }
 
   const personalWorkspaceRoute = getPersonalWorkspaceRoute();
-  if (personalWorkspaceRoute && !personalWorkspaceRoute.owner) {
-    return <PersonalCalendarSelector onExit={() => window.location.assign("/")} onSelect={(ownerId) => window.location.assign(`/?personal=1&owner=${ownerId}`)} />;
-  }
-
   if (personalWorkspaceRoute?.owner) {
     return <PersonalWorkspacePage ownerId={personalWorkspaceRoute.owner.id} ownerName={personalWorkspaceRoute.owner.name} onExit={() => window.location.assign("/")} />;
+  }
+
+  // The entrance has no dashboard dependency; data continues loading in the background.
+  if (portalMode === "landing") {
+    return <LandingPortal onTeacher={() => setPortalMode("teacher")} onStudent={() => setPortalMode("student")} />;
   }
 
   if (!dashboard) {
@@ -1775,10 +1776,6 @@ function App() {
   }
 
   const correctionTask = correctionTaskId ? dashboard.tasks.find((task) => task.id === correctionTaskId) : undefined;
-
-  if (portalMode === "landing") {
-    return <LandingPortal onTeacher={() => setPortalMode("teacher")} onStudent={() => setPortalMode("student")} />;
-  }
 
   if (portalMode === "student") {
     return (
@@ -1863,7 +1860,7 @@ function App() {
       <section className="top-dashboard">
         <div className="top-dashboard-main">
           <section className="hero-card">
-            <CurtainBrandHero className="teacher-dashboard-curtain" onSecretLongPress={() => window.location.assign("/?personal=1&view=owner-selector")} />
+            <CurtainBrandHero className="teacher-dashboard-curtain" onSecretLongPress={() => window.location.assign("/?personal=1&owner=bill")} />
             <div className="hero-panel teacher-hero-panel">
               <Sparkles size={28} />
               <strong>今日重点</strong>
@@ -2807,7 +2804,7 @@ function LandingPortal({ onTeacher, onStudent }: { onTeacher: () => void; onStud
   return (
     <main className="app-shell portal-shell">
       <section className="portal-hero">
-        <CurtainBrandHero onSecretLongPress={() => window.location.assign("/?personal=1&view=owner-selector")} />
+        <CurtainBrandHero onSecretLongPress={() => window.location.assign("/?personal=1&owner=bill")} />
         <div className="portal-choice-panel">
           <p className="eyebrow">Choose Entrance</p>
           <h2>请选择进入身份</h2>
@@ -3288,7 +3285,7 @@ function FilePreviewModal({
         {file.fileType.startsWith("image/") ? (
           <img src={fileUrl} alt={file.name} />
         ) : file.fileType === "application/pdf" ? (
-          <iframe title={file.name} src={fileUrl} />
+          <PdfPreview url={fileUrl} name={file.name} />
         ) : (
           <div className="preview-fallback">
             <p>当前文件类型不能直接内嵌预览，可以点击下方按钮打开或下载。</p>

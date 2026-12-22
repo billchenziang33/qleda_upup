@@ -15,6 +15,7 @@ import type {
 } from "./types";
 import type { PersonalTask, PersonalTaskDraft, PersonalTestSubtask } from "./personalTasks";
 import type { PersonalCalendarOwnerId } from "./personalCalendarOwners";
+import { createPendingJsonReads } from "./pendingJsonReads";
 
 const cloudBaseRunApiUrl = "https://qleda-api-263206-10-1437709388.sh.run.tcloudbase.com";
 
@@ -28,24 +29,39 @@ export function resolveApiUrl(path: string) {
   return path.startsWith("/") ? `${apiBaseUrl}${path}` : path;
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const isFormData = init?.body instanceof FormData;
-  const response = await fetch(`${apiBaseUrl}${path}`, {
-    headers: isFormData
-      ? init?.headers
-      : {
-          "Content-Type": "application/json",
-          ...init?.headers
-        },
-    cache: init?.method ? init.cache : "no-store",
-    ...init
-  });
+const pendingJsonReads = createPendingJsonReads();
 
-  if (!response.ok) {
-    throw new Error(`Request failed: ${response.status}`);
+async function fetchWithReadInvalidation(url: string, init?: RequestInit) {
+  const isMutation = !["GET", "HEAD", "OPTIONS"].includes((init?.method ?? "GET").toUpperCase());
+  if (!isMutation) return fetch(url, init);
+  pendingJsonReads.invalidate();
+  try {
+    return await fetch(url, init);
+  } finally {
+    pendingJsonReads.invalidate();
   }
+}
 
-  return response.json() as Promise<T>;
+async function request<T>(path: string, init?: RequestInit, shareRead = false): Promise<T> {
+  const execute = async () => {
+    const isFormData = init?.body instanceof FormData;
+    const headers = new Headers(init?.headers);
+    if (init?.body && !isFormData && !headers.has("Content-Type")) {
+      headers.set("Content-Type", "application/json");
+    }
+    const response = await fetchWithReadInvalidation(`${apiBaseUrl}${path}`, {
+      ...init,
+      headers,
+      cache: init?.method ? init.cache : "no-store"
+    });
+
+    if (!response.ok) {
+      throw new Error(`Request failed: ${response.status}`);
+    }
+
+    return response.json() as Promise<T>;
+  };
+  return shareRead && !init?.signal ? pendingJsonReads.read(`${apiBaseUrl}${path}`, execute) : execute();
 }
 
 export function getDashboard() {
@@ -53,14 +69,25 @@ export function getDashboard() {
 }
 
 export function getDashboardVersion() {
-  return request<DashboardVersion>("/api/dashboard/version");
+  return request<DashboardVersion>("/api/dashboard/version", undefined, true);
 }
 
 export function getPersonalTasks(month?: string, scope: "calendar" | "priority" = "calendar", ownerId: PersonalCalendarOwnerId = "bill", signal?: AbortSignal) {
   const query = new URLSearchParams({ scope });
   if (month) query.set("month", month);
   query.set("owner", ownerId);
-  return request<PersonalTask[]>(`/api/personal-tasks?${query.toString()}`, { signal });
+  return request<PersonalTask[]>(`/api/personal-tasks?${query.toString()}`, { signal }, true);
+}
+
+export function getPersonalTasksInRange(startDate: string, endDate: string, ownerId: PersonalCalendarOwnerId = "bill", signal?: AbortSignal) {
+  const query = new URLSearchParams({ scope: "calendar", startDate, endDate, owner: ownerId });
+  return request<PersonalTask[]>(`/api/personal-tasks?${query.toString()}`, { signal }, true);
+}
+
+export function getPersonalTestTasks(months: string[], ownerId: PersonalCalendarOwnerId = "bill", fromDate?: string) {
+  const query = new URLSearchParams({ months: months.join(","), owner: ownerId });
+  if (fromDate) query.set("fromDate", fromDate);
+  return request<PersonalTask[]>(`/api/personal-test-tasks?${query.toString()}`, undefined, true);
 }
 
 export function createPersonalTask(input: PersonalTaskDraft, ownerId: PersonalCalendarOwnerId = "bill") {
@@ -74,7 +101,7 @@ export function updatePersonalTask(taskId: string, input: Partial<PersonalTaskDr
 
 export async function deletePersonalTask(taskId: string, ownerId: PersonalCalendarOwnerId = "bill") {
   const query = new URLSearchParams({ owner: ownerId });
-  const response = await fetch(`${apiBaseUrl}/api/personal-tasks/${taskId}?${query.toString()}`, { method: "DELETE" });
+  const response = await fetchWithReadInvalidation(`${apiBaseUrl}/api/personal-tasks/${taskId}?${query.toString()}`, { method: "DELETE" });
   if (!response.ok) throw new Error(`Request failed: ${response.status}`);
 }
 
@@ -83,18 +110,24 @@ export function getPersonalTestSubtasks(testTaskId: string, ownerId: PersonalCal
   return request<PersonalTestSubtask[]>(`/api/personal-test-subtasks?${query.toString()}`);
 }
 
-export function createPersonalTestSubtask(input: { testTaskId: string; title: string }, ownerId: PersonalCalendarOwnerId = "bill") {
+export function getPersonalTestSubtasksBatch(testTaskIds: string[], ownerId: PersonalCalendarOwnerId = "bill") {
+  if (testTaskIds.length === 0) return Promise.resolve({} as Record<string, PersonalTestSubtask[]>);
+  const query = new URLSearchParams({ testTaskIds: testTaskIds.join(","), owner: ownerId });
+  return request<Record<string, PersonalTestSubtask[]>>(`/api/personal-test-subtasks?${query.toString()}`);
+}
+
+export function createPersonalTestSubtask(input: { testTaskId: string; title: string; date: string }, ownerId: PersonalCalendarOwnerId = "bill") {
   return request<PersonalTestSubtask>("/api/personal-test-subtasks", { method: "POST", body: JSON.stringify({ ...input, owner: ownerId }) });
 }
 
-export function updatePersonalTestSubtask(subtaskId: string, input: { title?: string; completed?: boolean }, ownerId: PersonalCalendarOwnerId = "bill") {
+export function updatePersonalTestSubtask(subtaskId: string, input: { title?: string; completed?: boolean; date?: string }, ownerId: PersonalCalendarOwnerId = "bill") {
   const query = new URLSearchParams({ owner: ownerId });
   return request<PersonalTestSubtask>(`/api/personal-test-subtasks/${subtaskId}?${query.toString()}`, { method: "PATCH", body: JSON.stringify(input) });
 }
 
 export async function deletePersonalTestSubtask(subtaskId: string, ownerId: PersonalCalendarOwnerId = "bill") {
   const query = new URLSearchParams({ owner: ownerId });
-  const response = await fetch(`${apiBaseUrl}/api/personal-test-subtasks/${subtaskId}?${query.toString()}`, { method: "DELETE" });
+  const response = await fetchWithReadInvalidation(`${apiBaseUrl}/api/personal-test-subtasks/${subtaskId}?${query.toString()}`, { method: "DELETE" });
   if (!response.ok) throw new Error(`Request failed: ${response.status}`);
 }
 
@@ -185,7 +218,7 @@ export function updatePrintJob(jobId: string, input: { status: "pending" | "prin
 }
 
 export async function deleteTask(taskId: string) {
-  const response = await fetch(`${apiBaseUrl}/api/tasks/${taskId}`, {
+  const response = await fetchWithReadInvalidation(`${apiBaseUrl}/api/tasks/${taskId}`, {
     method: "DELETE"
   });
 
@@ -195,7 +228,7 @@ export async function deleteTask(taskId: string) {
 }
 
 export async function deleteStudent(studentId: string) {
-  const response = await fetch(`${apiBaseUrl}/api/students/${studentId}`, {
+  const response = await fetchWithReadInvalidation(`${apiBaseUrl}/api/students/${studentId}`, {
     method: "DELETE"
   });
 
@@ -205,7 +238,7 @@ export async function deleteStudent(studentId: string) {
 }
 
 export async function deleteStudentGroup(groupName: string) {
-  const response = await fetch(`${apiBaseUrl}/api/student-groups/${encodeURIComponent(groupName)}`, {
+  const response = await fetchWithReadInvalidation(`${apiBaseUrl}/api/student-groups/${encodeURIComponent(groupName)}`, {
     method: "DELETE"
   });
 
@@ -215,7 +248,7 @@ export async function deleteStudentGroup(groupName: string) {
 }
 
 export async function deleteTeacherGroup(teacherId: string, groupName: string) {
-  const response = await fetch(`${apiBaseUrl}/api/teachers/${teacherId}/groups/${encodeURIComponent(groupName)}`, {
+  const response = await fetchWithReadInvalidation(`${apiBaseUrl}/api/teachers/${teacherId}/groups/${encodeURIComponent(groupName)}`, {
     method: "DELETE"
   });
 
@@ -225,7 +258,7 @@ export async function deleteTeacherGroup(teacherId: string, groupName: string) {
 }
 
 export async function deleteTaskFile(fileId: string) {
-  const response = await fetch(`${apiBaseUrl}/api/task-files/${fileId}`, {
+  const response = await fetchWithReadInvalidation(`${apiBaseUrl}/api/task-files/${fileId}`, {
     method: "DELETE"
   });
 
@@ -323,7 +356,7 @@ export function createPrintJob(input: { file: File; requester: string; copies: n
 }
 
 export async function deletePrintJob(jobId: string) {
-  const response = await fetch(`${apiBaseUrl}/api/print-jobs/${jobId}`, {
+  const response = await fetchWithReadInvalidation(`${apiBaseUrl}/api/print-jobs/${jobId}`, {
     method: "DELETE"
   });
 
@@ -417,7 +450,7 @@ export function updateDailyCheckTaskNote(input: {
 }
 
 export async function deleteSharedFile(sharedFileId: string) {
-  const response = await fetch(`${apiBaseUrl}/api/shared-files/${sharedFileId}`, {
+  const response = await fetchWithReadInvalidation(`${apiBaseUrl}/api/shared-files/${sharedFileId}`, {
     method: "DELETE"
   });
 

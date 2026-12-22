@@ -9,7 +9,12 @@ import multer from "multer";
 import PDFDocument from "pdfkit";
 import sharp from "sharp";
 import { z } from "zod";
-import { all, createId, databaseType, get, run } from "./db.js";
+import { all, createId, databaseType, get, run, runTransaction } from "./db.js";
+import { createResourceMetrics } from "./resource-metrics.js";
+import { createJsonCompressionMiddleware } from "./response-compression.js";
+import { createReadSingleFlight } from "./read-single-flight.js";
+import { dashboardVisibleTasksSql } from "./dashboard-visible-tasks.js";
+import { deleteStoredFile, readStoredFile, writeStoredFile } from "./cloud-storage.js";
 
 type Priority = "high" | "medium" | "low";
 type TaskStatus = "not_started" | "in_progress" | "submitted" | "reviewed" | "completed";
@@ -127,6 +132,20 @@ interface DailyCheckTaskNoteRow {
   updatedAt: string;
 }
 
+interface DashboardDailyCheckRow {
+  recordType: "entry" | "note";
+  id: string;
+  dateKey: string;
+  teacherId: string;
+  className: string;
+  studentId: string | null;
+  columnKey: string;
+  checked: number | null;
+  note: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 interface PersonalTaskRow {
   id: string;
   ownerId: string;
@@ -147,6 +166,7 @@ interface PersonalTestSubtaskRow {
   testTaskId: string;
   title: string;
   completed: number | boolean;
+  date?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -154,19 +174,25 @@ interface PersonalTestSubtaskRow {
 type PersonalTaskCategory = "class" | "homework" | "test" | "extracurricular";
 
 export const app = express();
+app.use(createResourceMetrics().middleware);
 const upload = multer({ storage: multer.memoryStorage() });
 const port = Number(process.env.PORT ?? 4000);
 const host = process.env.HOST ?? "0.0.0.0";
 const uploadDirectory = fileURLToPath(new URL("../data/uploads", import.meta.url));
 const exportDirectory = fileURLToPath(new URL("../data/exports", import.meta.url));
 const oldCompletedTaskRetentionDays = 2;
+const oldIncompleteTaskRetentionDays = 5;
 const oldCompletedTaskCleanupIntervalMs = 12 * 60 * 60 * 1000;
+const taskEvidenceReconciliationIntervalMs = 12 * 60 * 60 * 1000;
 const defaultPersonalCalendarOwnerId = "bill";
 const personalCalendarOwnerIdSchema = z.enum(["bill", "kevin", "lan", "monica"]);
 const dashboardResponseCacheTtlMs = 15 * 1000;
 const dashboardMaintenanceIntervalMs = 60 * 1000;
 let oldCompletedTaskCleanupAt = 0;
 let oldCompletedTaskCleanupPromise: Promise<void> | null = null;
+let oldIncompleteTaskCleanupAt = 0;
+let oldIncompleteTaskCleanupPromise: Promise<void> | null = null;
+let taskEvidenceReconciliationAt = 0;
 let dashboardMaintenanceAt = 0;
 let dashboardMaintenancePromise: Promise<void> | null = null;
 let dashboardResponseCache: { expiresAt: number; payload: unknown } | null = null;
@@ -188,9 +214,71 @@ app.use(
     }
   })
 );
+app.use(createJsonCompressionMiddleware());
 app.use(express.json());
 app.use("/uploads", express.static(uploadDirectory));
+app.get("/uploads/:storedName", async (req, res, next) => {
+  try {
+    const storedName = basename(String(req.params.storedName));
+    const fileUrl = `/uploads/${storedName}`;
+    const file = await get<{ fileData?: string | null; fileType?: string | null }>(
+      `SELECT fileType, fileData FROM task_files WHERE url = ? AND fileData IS NOT NULL AND fileData <> ''
+       UNION ALL
+       SELECT fileType, fileData FROM shared_files WHERE fileUrl = ? AND fileData IS NOT NULL AND fileData <> ''
+       LIMIT 1`,
+      [fileUrl, fileUrl]
+    );
+    let bytes: Buffer | null = file?.fileData ? Buffer.from(file.fileData, "base64") : null;
+    let fileType = file?.fileType || "application/octet-stream";
+    if (!bytes) {
+      const printJob = await get<{ fileType: string | null }>(
+        "SELECT fileType FROM print_jobs WHERE fileUrl = ? LIMIT 1",
+        [fileUrl]
+      );
+      if (printJob) {
+        fileType = printJob.fileType || fileType;
+        bytes = await readStoredFile("print-jobs", storedName);
+      }
+    }
+    if (!bytes) {
+      res.sendStatus(404);
+      return;
+    }
+
+    res.setHeader("Content-Type", fileType);
+    res.setHeader("Cache-Control", "public, max-age=0");
+    res.setHeader("Content-Length", String(bytes.length));
+    res.send(bytes);
+  } catch (error) {
+    next(error);
+  }
+});
 app.use("/exports", express.static(exportDirectory));
+app.get("/exports/:storedName", async (req, res, next) => {
+  try {
+    const storedName = basename(String(req.params.storedName));
+    const fileUrl = `/exports/${encodeURIComponent(storedName)}`;
+    const exportRecord = await get<{ imageUrl: string }>(
+      "SELECT imageUrl FROM parent_exports WHERE imageUrl = ? LIMIT 1",
+      [fileUrl]
+    );
+    if (!exportRecord) {
+      res.sendStatus(404);
+      return;
+    }
+    const bytes = await readStoredFile("exports", storedName);
+    if (!bytes) {
+      res.sendStatus(404);
+      return;
+    }
+    res.setHeader("Content-Type", "image/svg+xml; charset=utf-8");
+    res.setHeader("Cache-Control", "public, max-age=0");
+    res.setHeader("Content-Length", String(bytes.length));
+    res.send(bytes);
+  } catch (error) {
+    next(error);
+  }
+});
 
 const createStudentSchema = z.object({
   name: z.string().trim().min(1),
@@ -305,11 +393,33 @@ const dailyCheckTaskNoteSchema = z.object({
 const personalTaskDateSchema = z.string().regex(/^\d{4}-\d{2}-\d{2}$/).or(z.literal(""));
 const personalTaskMonthQuerySchema = z.object({
   month: z.string().regex(/^\d{4}-\d{2}$/).optional(),
+  startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
   scope: z.enum(["calendar", "priority"]).default("calendar"),
   owner: personalCalendarOwnerIdSchema.default(defaultPersonalCalendarOwnerId)
 }).superRefine((value, context) => {
-  if (value.scope === "calendar" && !value.month) {
-    context.addIssue({ code: z.ZodIssueCode.custom, path: ["month"], message: "month is required for calendar tasks" });
+  if (value.scope !== "calendar") return;
+
+  const hasRange = Boolean(value.startDate || value.endDate);
+  if (hasRange && value.month) {
+    context.addIssue({ code: z.ZodIssueCode.custom, path: ["month"], message: "date range cannot be combined with month" });
+  }
+  if (hasRange && (!value.startDate || !value.endDate)) {
+    context.addIssue({ code: z.ZodIssueCode.custom, path: ["startDate"], message: "both startDate and endDate are required" });
+  }
+  if (!hasRange && !value.month) {
+    context.addIssue({ code: z.ZodIssueCode.custom, path: ["month"], message: "month or a date range is required for calendar tasks" });
+  }
+  if (value.startDate && value.endDate) {
+    const start = Date.parse(`${value.startDate}T00:00:00Z`);
+    const end = Date.parse(`${value.endDate}T00:00:00Z`);
+    const validStart = Number.isFinite(start) && new Date(start).toISOString().slice(0, 10) === value.startDate;
+    const validEnd = Number.isFinite(end) && new Date(end).toISOString().slice(0, 10) === value.endDate;
+    if (!validStart || !validEnd || end < start) {
+      context.addIssue({ code: z.ZodIssueCode.custom, path: ["startDate"], message: "date range is invalid" });
+    } else if (Math.floor((end - start) / 86_400_000) + 1 > 31) {
+      context.addIssue({ code: z.ZodIssueCode.custom, path: ["endDate"], message: "date range must be at most 31 days" });
+    }
   }
 });
 const personalTaskCreateSchema = z.object({
@@ -335,13 +445,29 @@ const personalTaskUpdateSchema = z.object({
   completed: z.boolean().optional()
 });
 const personalOwnerQuerySchema = z.object({ owner: personalCalendarOwnerIdSchema.default(defaultPersonalCalendarOwnerId) });
-const personalTestSubtaskQuerySchema = z.object({
-  testTaskId: z.string().trim().min(1).max(80),
+const personalTestTaskQuerySchema = z.object({
+  months: z.string().min(1).max(95)
+    .transform((value) => [...new Set(value.split(","))])
+    .pipe(z.array(z.string().length(7).regex(/^\d{4}-(0[1-9]|1[0-2])$/)).min(1).max(12)),
   owner: personalCalendarOwnerIdSchema.default(defaultPersonalCalendarOwnerId)
+});
+const personalTestSubtaskBatchIdsSchema = z.string().trim().min(1).max(8192)
+  .transform((value) => value.split(",").map((id) => id.trim()))
+  .pipe(z.array(z.string().min(1).max(80)).min(1).max(100))
+  .transform((ids) => [...new Set(ids)]);
+const personalTestSubtaskQuerySchema = z.object({
+  testTaskId: z.string().trim().min(1).max(80).optional(),
+  testTaskIds: personalTestSubtaskBatchIdsSchema.optional(),
+  owner: personalCalendarOwnerIdSchema.default(defaultPersonalCalendarOwnerId)
+}).superRefine((value, context) => {
+  if (Boolean(value.testTaskId) === Boolean(value.testTaskIds)) {
+    context.addIssue({ code: z.ZodIssueCode.custom, path: ["testTaskId"], message: "provide exactly one testTaskId or testTaskIds" });
+  }
 });
 const personalTestSubtaskCreateSchema = z.object({
   testTaskId: z.string().trim().min(1).max(80),
   title: z.string().trim().min(1).max(255),
+  date: personalTaskDateSchema.optional(),
   owner: personalCalendarOwnerIdSchema.default(defaultPersonalCalendarOwnerId)
 });
 const personalTestSubtaskUpdateSchema = z.object({
@@ -413,6 +539,15 @@ async function deleteStoredAppFile(fileUrl: string, baseRoute: "/uploads/" | "/e
   if (!fileUrl.startsWith(baseRoute)) return;
   const storedName = basename(fileUrl.replace(baseRoute, ""));
   await unlink(join(directory, storedName)).catch(() => undefined);
+  if (baseRoute === "/exports/") {
+    await deleteStoredFile("exports", storedName).catch(() => false);
+  }
+}
+
+async function deleteParentExportsForTask(taskId: string) {
+  const exports = await all<{ imageUrl: string }>("SELECT imageUrl FROM parent_exports WHERE taskId = ?", [taskId]);
+  await Promise.all(exports.map((item) => deleteStoredAppFile(item.imageUrl, "/exports/", exportDirectory)));
+  await run("DELETE FROM parent_exports WHERE taskId = ?", [taskId]);
 }
 
 async function writeAuditLog(input: {
@@ -464,6 +599,8 @@ async function ensureTeacherUser(name: string) {
 
 async function touchDashboardVersion(timestamp = now()) {
   dashboardResponseCache = null;
+  dashboardCacheRevision++;
+  dashboardBuilds.invalidate();
   const marker = `${timestamp}:${createId("dv")}`;
   if (databaseType() === "mysql") {
     await run(
@@ -509,6 +646,14 @@ async function markTasksWithTaskEvidenceCompleted() {
        )`,
     [now()]
   );
+}
+
+async function reconcileTaskEvidenceIfDue() {
+  const startedAt = Date.now();
+  if (startedAt - taskEvidenceReconciliationAt < taskEvidenceReconciliationIntervalMs) return;
+
+  await markTasksWithTaskEvidenceCompleted();
+  taskEvidenceReconciliationAt = Date.now();
 }
 
 async function cleanupOldCompletedTasks() {
@@ -588,6 +733,76 @@ async function cleanupOldCompletedTasks() {
   return oldCompletedTaskCleanupPromise;
 }
 
+async function cleanupOldIncompleteTasks() {
+  const startedAt = Date.now();
+  if (oldIncompleteTaskCleanupPromise) return oldIncompleteTaskCleanupPromise;
+  if (startedAt - oldIncompleteTaskCleanupAt < oldCompletedTaskCleanupIntervalMs) return;
+
+  let cleanupSucceeded = false;
+  oldIncompleteTaskCleanupPromise = (async () => {
+    const cutoffDate = subtractDays(oldIncompleteTaskRetentionDays).toISOString().slice(0, 10);
+    const expiredTasks = await all<Pick<TaskRow, "id">>(
+      "SELECT id FROM tasks WHERE status <> 'completed' AND dueDate <> '' AND dueDate < ?",
+      [cutoffDate]
+    );
+    if (!expiredTasks.length) {
+      cleanupSucceeded = true;
+      return;
+    }
+
+    const taskFilesWhere = `taskId IN (
+      SELECT id
+      FROM tasks
+      WHERE status <> 'completed' AND dueDate <> '' AND dueDate < ?
+    )`;
+    const [taskFiles, parentExports] = await Promise.all([
+      all<Pick<TaskFileRow, "id" | "taskId" | "url">>(
+        `SELECT id, taskId, url FROM task_files WHERE ${taskFilesWhere}`,
+        [cutoffDate]
+      ),
+      all<{ id: string; taskId: string; imageUrl: string }>(
+        `SELECT id, taskId, imageUrl FROM parent_exports WHERE taskId IN (
+           SELECT id FROM tasks WHERE status <> 'completed' AND dueDate <> '' AND dueDate < ?
+         )`,
+        [cutoffDate]
+      )
+    ]);
+
+    await Promise.all([
+      ...taskFiles.map((file) => deleteStoredAppFile(file.url, "/uploads/", uploadDirectory)),
+      ...parentExports.map((item) => deleteStoredAppFile(item.imageUrl, "/exports/", exportDirectory))
+    ]);
+
+    const expiredTaskSubquery = `
+      SELECT id
+      FROM tasks
+      WHERE status <> 'completed' AND dueDate <> '' AND dueDate < ?
+    `;
+    await run(`DELETE FROM audit_logs WHERE entityType = 'task' AND entityId IN (${expiredTaskSubquery})`, [cutoffDate]);
+    await run(`DELETE FROM parent_exports WHERE taskId IN (${expiredTaskSubquery})`, [cutoffDate]);
+    await run(`DELETE FROM task_files WHERE taskId IN (${expiredTaskSubquery})`, [cutoffDate]);
+    await run(`DELETE FROM tasks WHERE status <> 'completed' AND dueDate <> '' AND dueDate < ?`, [cutoffDate]);
+
+    await writeAuditLog({
+      actor: "system",
+      action: "old_incomplete_tasks_cleaned",
+      entityType: "task",
+      entityId: `cleanup-before-${cutoffDate}`,
+      detail: `Deleted ${expiredTasks.length} incomplete tasks older than ${oldIncompleteTaskRetentionDays} days and ${taskFiles.length} related files`
+    });
+    cleanupSucceeded = true;
+  })()
+    .catch((error) => {
+      console.error("Failed to cleanup old incomplete tasks", error);
+    })
+    .finally(() => {
+      if (cleanupSucceeded) oldIncompleteTaskCleanupAt = Date.now();
+      oldIncompleteTaskCleanupPromise = null;
+    });
+
+  return oldIncompleteTaskCleanupPromise;
+}
+
 function scheduleDashboardMaintenance() {
   const startedAt = Date.now();
   if (dashboardMaintenancePromise || startedAt - dashboardMaintenanceAt < dashboardMaintenanceIntervalMs) return;
@@ -595,7 +810,8 @@ function scheduleDashboardMaintenance() {
   dashboardMaintenanceAt = startedAt;
   dashboardMaintenancePromise = (async () => {
     await cleanupOldCompletedTasks();
-    await markTasksWithTaskEvidenceCompleted();
+    await reconcileTaskEvidenceIfDue();
+    await cleanupOldIncompleteTasks();
   })()
     .catch((error) => {
       console.error("Failed to run dashboard maintenance", error);
@@ -674,6 +890,15 @@ function getPersonalTaskEffectiveCategory(task: Pick<PersonalTaskRow, "title" | 
 function mapPersonalTestSubtask(subtask: PersonalTestSubtaskRow) {
   const { ownerId: _ownerId, ...mapped } = subtask;
   return { ...mapped, completed: Boolean(subtask.completed) };
+}
+
+function getCalendarTaskIdForSubtask(subtaskId: string) {
+  return `subtask-calendar-${subtaskId}`;
+}
+
+function getSubtaskIdForCalendarTask(taskId: string) {
+  const prefix = "subtask-calendar-";
+  return taskId.startsWith(prefix) ? taskId.slice(prefix.length) : null;
 }
 
 async function getOwnedTestTask(testTaskId: string, ownerId: string) {
@@ -1138,6 +1363,7 @@ async function attachDailyFeedbackImageData(files: TaskFileRow[]) {
 const dailyFeedbackPdfCache = new Map<string, { expiresAt: number; pdf: Buffer }>();
 const dailyFeedbackPdfCacheTtlMs = 60 * 60 * 1000;
 const dailyFeedbackPdfCacheMaxEntries = 30;
+const dailyFeedbackPdfBuilds = createReadSingleFlight(dailyFeedbackPdfCacheMaxEntries);
 
 function createDailyFeedbackCacheKey(input: {
   student: StudentRow;
@@ -1168,7 +1394,7 @@ function createDailyFeedbackCacheKey(input: {
     );
   });
   input.taskFiles.forEach((file) => {
-    hash.update([file.id, file.taskId, file.name, file.fileType, file.fileSize || "", file.createdAt].join("|"));
+    hash.update([file.id, file.taskId, file.uploaderId, file.uploaderRole, file.name, file.fileType, file.url, file.fileSize || "", file.createdAt].join("|"));
   });
   return `${input.student.id}:${input.date}:${hash.digest("hex")}`;
 }
@@ -1184,6 +1410,20 @@ function rememberDailyFeedbackPdf(cacheKey: string, pdf: Buffer) {
     if (!oldestKey) break;
     dailyFeedbackPdfCache.delete(oldestKey);
   }
+}
+
+async function getDailyFeedbackPdf(cacheKey: string, build: () => Promise<Buffer>) {
+  const cached = dailyFeedbackPdfCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) return cached.pdf;
+  if (cached) dailyFeedbackPdfCache.delete(cacheKey);
+
+  return dailyFeedbackPdfBuilds.read(cacheKey, async () => {
+    const concurrentCacheHit = dailyFeedbackPdfCache.get(cacheKey);
+    if (concurrentCacheHit && concurrentCacheHit.expiresAt > Date.now()) return concurrentCacheHit.pdf;
+    const pdf = await build();
+    rememberDailyFeedbackPdf(cacheKey, pdf);
+    return pdf;
+  });
 }
 
 async function createDailyFeedbackPdf(input: {
@@ -1375,6 +1615,7 @@ async function createParentFeedbackImage(input: {
 
   await mkdir(exportDirectory, { recursive: true });
   await writeFile(join(exportDirectory, exportedName), svg, "utf8");
+  await writeStoredFile("exports", exportedName, Buffer.from(svg, "utf8"));
   return { id, exportedName, exportedUrl };
 }
 
@@ -1392,9 +1633,17 @@ app.get("/api/dashboard/version", async (_req, res, next) => {
 
 app.get("/api/personal-tasks", async (req, res, next) => {
   try {
-    const { month, scope, owner } = personalTaskMonthQuerySchema.parse(req.query);
-    const where = scope === "priority" ? "isPriority = 1" : "isPriority = 0 AND date LIKE ?";
-    const params = scope === "priority" ? [owner] : [owner, `${month}%`];
+    const { month, startDate, endDate, scope, owner } = personalTaskMonthQuerySchema.parse(req.query);
+    const where = scope === "priority"
+      ? "isPriority = 1"
+      : startDate && endDate
+        ? "isPriority = 0 AND date >= ? AND date <= ?"
+        : "isPriority = 0 AND date LIKE ?";
+    const params = scope === "priority"
+      ? [owner]
+      : startDate && endDate
+        ? [owner, startDate, endDate]
+        : [owner, `${month}%`];
     const tasks = await all<PersonalTaskRow>(
       `SELECT id, ownerId, title, description, date, priority, category, isPriority, completed, createdAt, updatedAt
        FROM personal_tasks
@@ -1403,6 +1652,26 @@ app.get("/api/personal-tasks", async (req, res, next) => {
       params
     );
     res.json(tasks.map(mapPersonalTask));
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.get("/api/personal-test-tasks", async (req, res, next) => {
+  try {
+    const { months, owner } = personalTestTaskQuerySchema.parse(req.query);
+    const tasks = await all<PersonalTaskRow>(
+      `SELECT id, ownerId, title, description, date, priority, category, isPriority, completed, createdAt, updatedAt
+       FROM personal_tasks
+       WHERE ownerId = ? AND isPriority = 0
+         AND (${months.map(() => "date LIKE ?").join(" OR ")})
+         AND (category = 'test' OR category IS NULL OR category = '')
+       ORDER BY date ASC, completed ASC, createdAt ASC`,
+      [owner, ...months.map((month) => `${month}%`)]
+    );
+    res.json(tasks
+      .filter((task) => (task.category || inferPersonalTaskCategory(task.title)) === "test")
+      .map(mapPersonalTask));
   } catch (error) {
     next(error);
   }
@@ -1418,7 +1687,6 @@ app.post("/api/personal-tasks", async (req, res, next) => {
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
       [id, payload.owner, payload.title, payload.description, payload.date, payload.priority, payload.category, payload.isPriority ? 1 : 0, timestamp, timestamp]
     );
-    await touchDashboardVersion(timestamp);
     const saved = await get<PersonalTaskRow>(
       "SELECT id, ownerId, title, description, date, priority, category, isPriority, completed, createdAt, updatedAt FROM personal_tasks WHERE id = ? AND ownerId = ?",
       [id, payload.owner]
@@ -1448,24 +1716,43 @@ app.patch("/api/personal-tasks/:taskId", async (req, res, next) => {
     }
 
     const timestamp = now();
-    await run(
-      `UPDATE personal_tasks
-       SET title = ?, description = ?, date = ?, priority = ?, category = ?, isPriority = ?, completed = ?, updatedAt = ?
-       WHERE id = ? AND ownerId = ?`,
-      [
-        payload.title ?? existing.title,
+    const nextTitle = payload.title ?? existing.title;
+    const nextCompleted = payload.completed === undefined ? Number(existing.completed) : payload.completed ? 1 : 0;
+    const updateStatement = {
+      sql: `UPDATE personal_tasks
+            SET title = ?, description = ?, date = ?, priority = ?, category = ?, isPriority = ?, completed = ?, updatedAt = ?
+            WHERE id = ? AND ownerId = ?`,
+      params: [
+        nextTitle,
         payload.description ?? existing.description,
         payload.date ?? existing.date,
         payload.priority ?? existing.priority,
         payload.category ?? existing.category,
         payload.isPriority === undefined ? Number(existing.isPriority) : payload.isPriority ? 1 : 0,
-        payload.completed === undefined ? Number(existing.completed) : payload.completed ? 1 : 0,
+        nextCompleted,
         timestamp,
         taskId,
         owner
       ]
-    );
-    await touchDashboardVersion(timestamp);
+    };
+    const linkedSubtaskId = getSubtaskIdForCalendarTask(taskId);
+    const linkedSubtask = linkedSubtaskId
+      ? await get<Pick<PersonalTestSubtaskRow, "id">>(
+          "SELECT id FROM personal_test_subtasks WHERE id = ? AND ownerId = ?",
+          [linkedSubtaskId, owner]
+        )
+      : undefined;
+    if (linkedSubtask && linkedSubtaskId) {
+      await runTransaction([
+        updateStatement,
+        {
+          sql: `UPDATE personal_test_subtasks SET title = ?, completed = ?, updatedAt = ? WHERE id = ? AND ownerId = ?`,
+          params: [nextTitle, nextCompleted, timestamp, linkedSubtaskId, owner]
+        }
+      ]);
+    } else {
+      await run(updateStatement.sql, updateStatement.params);
+    }
     const saved = await get<PersonalTaskRow>(
       "SELECT id, ownerId, title, description, date, priority, category, isPriority, completed, createdAt, updatedAt FROM personal_tasks WHERE id = ? AND ownerId = ?",
       [taskId, owner]
@@ -1478,8 +1765,49 @@ app.patch("/api/personal-tasks/:taskId", async (req, res, next) => {
 
 app.get("/api/personal-test-subtasks", async (req, res, next) => {
   try {
-    const { testTaskId, owner } = personalTestSubtaskQuerySchema.parse(req.query);
-    if (!await getOwnedTestTask(testTaskId, owner)) {
+    const { testTaskId, testTaskIds, owner } = personalTestSubtaskQuerySchema.parse(req.query);
+    if (testTaskIds) {
+      const parentTasks = await all<Pick<PersonalTaskRow, "id" | "ownerId" | "title" | "category" | "isPriority">>(
+        `SELECT id, ownerId, title, category, isPriority
+         FROM personal_tasks
+         WHERE ownerId = ? AND id IN (${testTaskIds.map(() => "?").join(", ")})`,
+        [owner, ...testTaskIds]
+      );
+      const validTestTaskIds = new Set(parentTasks
+        .filter((task) => !Boolean(task.isPriority) && getPersonalTaskEffectiveCategory(task) === "test")
+        .map((task) => task.id));
+      if (testTaskIds.some((id) => !validTestTaskIds.has(id))) {
+        res.status(404).json({ message: "Test task not found" });
+        return;
+      }
+
+      const subtasks = await all<PersonalTestSubtaskRow>(
+        `SELECT id, ownerId, testTaskId, title, completed, createdAt, updatedAt
+         FROM personal_test_subtasks
+         WHERE ownerId = ? AND testTaskId IN (${testTaskIds.map(() => "?").join(", ")})
+         ORDER BY testTaskId ASC, completed ASC, createdAt ASC`,
+        [owner, ...testTaskIds]
+      );
+      const calendarIds = subtasks.map((subtask) => getCalendarTaskIdForSubtask(subtask.id));
+      const linkedTasks = calendarIds.length
+        ? await all<Pick<PersonalTaskRow, "id" | "date">>(
+            `SELECT id, date FROM personal_tasks WHERE ownerId = ? AND id IN (${calendarIds.map(() => "?").join(", ")})`,
+            [owner, ...calendarIds]
+          )
+        : [];
+      const datesByTaskId = new Map(linkedTasks.map((task) => [task.id, task.date]));
+      const grouped = Object.fromEntries(testTaskIds.map((id) => [id, [] as Array<ReturnType<typeof mapPersonalTestSubtask> & { date: string | null }>]));
+      for (const subtask of subtasks) {
+        grouped[subtask.testTaskId]?.push({
+          ...mapPersonalTestSubtask(subtask),
+          date: datesByTaskId.get(getCalendarTaskIdForSubtask(subtask.id)) ?? null
+        });
+      }
+      res.json(grouped);
+      return;
+    }
+
+    if (!testTaskId || !await getOwnedTestTask(testTaskId, owner)) {
       res.status(404).json({ message: "Test task not found" });
       return;
     }
@@ -1490,7 +1818,18 @@ app.get("/api/personal-test-subtasks", async (req, res, next) => {
        ORDER BY completed ASC, createdAt ASC`,
       [owner, testTaskId]
     );
-    res.json(subtasks.map(mapPersonalTestSubtask));
+    const calendarIds = subtasks.map((subtask) => getCalendarTaskIdForSubtask(subtask.id));
+    const linkedTasks = calendarIds.length
+      ? await all<Pick<PersonalTaskRow, "id" | "date">>(
+          `SELECT id, date FROM personal_tasks WHERE ownerId = ? AND id IN (${calendarIds.map(() => "?").join(", ")})`,
+          [owner, ...calendarIds]
+        )
+      : [];
+    const datesByTaskId = new Map(linkedTasks.map((task) => [task.id, task.date]));
+    res.json(subtasks.map((subtask) => ({
+      ...mapPersonalTestSubtask(subtask),
+      date: datesByTaskId.get(getCalendarTaskIdForSubtask(subtask.id)) ?? null
+    })));
   } catch (error) {
     next(error);
   }
@@ -1505,17 +1844,24 @@ app.post("/api/personal-test-subtasks", async (req, res, next) => {
     }
     const timestamp = now();
     const id = createId("pts");
-    await run(
-      `INSERT INTO personal_test_subtasks (id, ownerId, testTaskId, title, completed, createdAt, updatedAt)
-       VALUES (?, ?, ?, ?, 0, ?, ?)`,
-      [id, payload.owner, payload.testTaskId, payload.title, timestamp, timestamp]
-    );
-    await touchDashboardVersion(timestamp);
+    const statements = [{
+      sql: `INSERT INTO personal_test_subtasks (id, ownerId, testTaskId, title, completed, createdAt, updatedAt)
+            VALUES (?, ?, ?, ?, 0, ?, ?)`,
+      params: [id, payload.owner, payload.testTaskId, payload.title, timestamp, timestamp]
+    }];
+    if (payload.date) {
+      statements.push({
+        sql: `INSERT INTO personal_tasks (id, ownerId, title, description, date, priority, category, isPriority, completed, createdAt, updatedAt)
+              VALUES (?, ?, ?, '', ?, 'medium', 'homework', 0, 0, ?, ?)`,
+        params: [getCalendarTaskIdForSubtask(id), payload.owner, payload.title, payload.date, timestamp, timestamp]
+      });
+    }
+    await runTransaction(statements);
     const saved = await get<PersonalTestSubtaskRow>(
       "SELECT id, ownerId, testTaskId, title, completed, createdAt, updatedAt FROM personal_test_subtasks WHERE id = ? AND ownerId = ?",
       [id, payload.owner]
     );
-    res.status(201).json(saved ? mapPersonalTestSubtask(saved) : null);
+    res.status(201).json(saved ? { ...mapPersonalTestSubtask(saved), date: payload.date ?? null } : null);
   } catch (error) {
     next(error);
   }
@@ -1535,18 +1881,31 @@ app.patch("/api/personal-test-subtasks/:subtaskId", async (req, res, next) => {
       return;
     }
     const timestamp = now();
-    await run(
-      `UPDATE personal_test_subtasks
-       SET title = ?, completed = ?, updatedAt = ?
-       WHERE id = ? AND ownerId = ?`,
-      [payload.title ?? existing.title, payload.completed === undefined ? Number(existing.completed) : payload.completed ? 1 : 0, timestamp, subtaskId, owner]
+    const nextTitle = payload.title ?? existing.title;
+    const nextCompleted = payload.completed === undefined ? Number(existing.completed) : payload.completed ? 1 : 0;
+    const linkedTaskId = getCalendarTaskIdForSubtask(subtaskId);
+    const linkedTask = await get<Pick<PersonalTaskRow, "id">>(
+      "SELECT id FROM personal_tasks WHERE id = ? AND ownerId = ? AND isPriority = 0",
+      [linkedTaskId, owner]
     );
-    await touchDashboardVersion(timestamp);
+    const statements = [{
+      sql: `UPDATE personal_test_subtasks
+            SET title = ?, completed = ?, updatedAt = ?
+            WHERE id = ? AND ownerId = ?`,
+      params: [nextTitle, nextCompleted, timestamp, subtaskId, owner]
+    }];
+    if (linkedTask) {
+      statements.push({
+        sql: `UPDATE personal_tasks SET title = ?, completed = ?, updatedAt = ? WHERE id = ? AND ownerId = ?`,
+        params: [nextTitle, nextCompleted, timestamp, linkedTaskId, owner]
+      });
+    }
+    await runTransaction(statements);
     const saved = await get<PersonalTestSubtaskRow>(
       "SELECT id, ownerId, testTaskId, title, completed, createdAt, updatedAt FROM personal_test_subtasks WHERE id = ? AND ownerId = ?",
       [subtaskId, owner]
     );
-    res.json(saved ? mapPersonalTestSubtask(saved) : null);
+    res.json(saved ? { ...mapPersonalTestSubtask(saved), date: linkedTask ? (await get<Pick<PersonalTaskRow, "date">>("SELECT date FROM personal_tasks WHERE id = ? AND ownerId = ?", [linkedTaskId, owner]))?.date ?? null : null } : null);
   } catch (error) {
     next(error);
   }
@@ -1564,8 +1923,10 @@ app.delete("/api/personal-test-subtasks/:subtaskId", async (req, res, next) => {
       res.status(404).json({ message: "Test subtask not found" });
       return;
     }
-    await run("DELETE FROM personal_test_subtasks WHERE id = ? AND ownerId = ?", [subtaskId, owner]);
-    await touchDashboardVersion(now());
+    await runTransaction([
+      { sql: "DELETE FROM personal_test_subtasks WHERE id = ? AND ownerId = ?", params: [subtaskId, owner] },
+      { sql: "DELETE FROM personal_tasks WHERE id = ? AND ownerId = ? AND isPriority = 0", params: [getCalendarTaskIdForSubtask(subtaskId), owner] }
+    ]);
     res.status(204).send();
   } catch (error) {
     next(error);
@@ -1576,8 +1937,8 @@ app.delete("/api/personal-tasks/:taskId", async (req, res, next) => {
   try {
     const { owner } = personalOwnerQuerySchema.parse(req.query);
     const taskId = String(req.params.taskId);
-    const existing = await get<Pick<PersonalTaskRow, "id">>(
-      "SELECT id FROM personal_tasks WHERE id = ? AND ownerId = ?",
+    const existing = await get<Pick<PersonalTaskRow, "id" | "title" | "category" | "isPriority">>(
+      "SELECT id, title, category, isPriority FROM personal_tasks WHERE id = ? AND ownerId = ?",
       [taskId, owner]
     );
     if (!existing) {
@@ -1586,13 +1947,35 @@ app.delete("/api/personal-tasks/:taskId", async (req, res, next) => {
     }
 
     const timestamp = now();
-    await run("DELETE FROM personal_tasks WHERE id = ? AND ownerId = ?", [taskId, owner]);
-    await touchDashboardVersion(timestamp);
+    const linkedSubtaskId = getSubtaskIdForCalendarTask(taskId);
+    const statements = [{ sql: "DELETE FROM personal_tasks WHERE id = ? AND ownerId = ?", params: [taskId, owner] }];
+    if (linkedSubtaskId) {
+      statements.push({
+        sql: "DELETE FROM personal_test_subtasks WHERE id = ? AND ownerId = ?",
+        params: [linkedSubtaskId, owner]
+      });
+    } else if (!existing.isPriority && getPersonalTaskEffectiveCategory(existing) === "test") {
+      const childSubtasks = await all<Pick<PersonalTestSubtaskRow, "id">>(
+        "SELECT id FROM personal_test_subtasks WHERE ownerId = ? AND testTaskId = ?",
+        [owner, taskId]
+      );
+      const linkedIds = childSubtasks.map((subtask) => getCalendarTaskIdForSubtask(subtask.id));
+      if (linkedIds.length) {
+        statements.push({
+          sql: `DELETE FROM personal_tasks WHERE ownerId = ? AND id IN (${linkedIds.map(() => "?").join(", ")})`,
+          params: [owner, ...linkedIds]
+        });
+      }
+    }
+    await runTransaction(statements);
     res.status(204).send();
   } catch (error) {
     next(error);
   }
 });
+
+let dashboardCacheRevision = 0;
+const dashboardBuilds = createReadSingleFlight(1);
 
 app.get("/api/dashboard", async (_req, res, next) => {
   try {
@@ -1601,8 +1984,10 @@ app.get("/api/dashboard", async (_req, res, next) => {
       res.json(dashboardResponseCache.payload);
       return;
     }
+    const revision = dashboardCacheRevision;
+    const payload = await dashboardBuilds.read(String(revision), async () => {
     const todayDateKey = getShanghaiDateKey();
-    const [users, students, tasks, parentExports, printJobs, auditLogs, chatMessages, sharedFiles, dailyCheckEntries, dailyCheckTaskNotes, version] = await Promise.all([
+    const [users, students, tasks, parentExports, printJobs, auditLogs, chatMessages, sharedFiles, dailyCheckRows, version] = await Promise.all([
       all("SELECT * FROM users WHERE role <> 'archived_teacher' ORDER BY createdAt ASC"),
       all<StudentRow>(
         `SELECT students.id, students.name, students.grade, students.targetScore, students.currentLevel, students.\`group\` AS \`group\`,
@@ -1611,7 +1996,7 @@ app.get("/api/dashboard", async (_req, res, next) => {
          INNER JOIN users ON users.id = students.teacherId AND users.role = 'teacher'
          ORDER BY students.createdAt ASC`
       ),
-      all<TaskRow>("SELECT * FROM tasks ORDER BY createdAt ASC"),
+      all<TaskRow>(dashboardVisibleTasksSql),
       all("SELECT * FROM parent_exports ORDER BY createdAt DESC"),
       all<PrintJobRow>("SELECT * FROM print_jobs ORDER BY createdAt DESC"),
       all<AuditLogRow>("SELECT * FROM audit_logs ORDER BY createdAt DESC LIMIT 80"),
@@ -1619,12 +2004,44 @@ app.get("/api/dashboard", async (_req, res, next) => {
       all<SharedFileRow>(
         "SELECT id, uploaderId, uploaderRole, uploaderName, note, fileName, fileType, fileUrl, fileSize, createdAt FROM shared_files ORDER BY createdAt DESC LIMIT 40"
       ),
-      all<DailyCheckEntryRow>("SELECT * FROM daily_check_entries WHERE dateKey = ? ORDER BY updatedAt DESC", [todayDateKey]),
-      all<DailyCheckTaskNoteRow>("SELECT * FROM daily_check_task_notes WHERE dateKey = ? ORDER BY updatedAt DESC", [todayDateKey]),
+      all<DashboardDailyCheckRow>(
+        `SELECT 'entry' AS recordType, id, dateKey, teacherId, className, studentId, columnKey, checked, note, createdAt, updatedAt
+         FROM daily_check_entries WHERE dateKey = ?
+         UNION ALL
+         SELECT 'note' AS recordType, id, dateKey, teacherId, className, NULL AS studentId, columnKey, NULL AS checked, note, createdAt, updatedAt
+         FROM daily_check_task_notes WHERE dateKey = ?
+         ORDER BY updatedAt DESC`,
+        [todayDateKey, todayDateKey]
+      ),
       readDashboardVersion()
     ]);
-    const visibleStudentIds = new Set(students.map((student) => student.id));
-    const visibleTasks = tasks.filter((task) => visibleStudentIds.has(task.studentId));
+    const dailyCheckEntries = dailyCheckRows
+      .filter((row) => row.recordType === "entry")
+      .map((row): DailyCheckEntryRow => ({
+        id: row.id,
+        dateKey: row.dateKey,
+        teacherId: row.teacherId,
+        className: row.className,
+        studentId: row.studentId ?? "",
+        columnKey: row.columnKey,
+        checked: row.checked ?? 0,
+        note: row.note,
+        createdAt: row.createdAt,
+        updatedAt: row.updatedAt
+      }));
+    const dailyCheckTaskNotes = dailyCheckRows
+      .filter((row) => row.recordType === "note")
+      .map(({ id, dateKey, teacherId, className, columnKey, note, createdAt, updatedAt }) => ({
+        id,
+        dateKey,
+        teacherId,
+        className,
+        columnKey,
+        note,
+        createdAt,
+        updatedAt
+      }));
+    const visibleTasks = tasks;
     const relevantTaskIds = getDashboardRelevantTaskIds(visibleTasks, oldCompletedTaskRetentionDays);
     const taskFiles =
       relevantTaskIds.length > 0
@@ -1636,12 +2053,11 @@ app.get("/api/dashboard", async (_req, res, next) => {
             relevantTaskIds
           )
         : [];
-    const correctedTaskRows = await all<{ taskId: string }>(
-      `SELECT DISTINCT taskId
-       FROM task_files
-       WHERE uploaderRole = 'assistant' AND fileType LIKE 'image/%'`
+    const tasksWithCorrection = new Set(
+      taskFiles
+        .filter((file) => file.uploaderRole === "assistant" && file.fileType.toLowerCase().startsWith("image/"))
+        .map((file) => file.taskId)
     );
-    const tasksWithCorrection = new Set(correctedTaskRows.map((row) => row.taskId));
     const pendingReviewTasks = visibleTasks.filter((task) => task.status !== "completed" && !tasksWithCorrection.has(task.id));
 
     const payload = {
@@ -1666,10 +2082,14 @@ app.get("/api/dashboard", async (_req, res, next) => {
         pendingPrintJobs: printJobs.filter((job) => job.status === "pending").length
       }
     };
-    dashboardResponseCache = {
-      expiresAt: Date.now() + dashboardResponseCacheTtlMs,
-      payload
-    };
+    if (revision === dashboardCacheRevision) {
+      dashboardResponseCache = {
+        expiresAt: Date.now() + dashboardResponseCacheTtlMs,
+        payload
+      };
+    }
+    return payload;
+    });
     res.once("finish", scheduleDashboardMaintenance);
     res.json(payload);
   } catch (error) {
@@ -1830,6 +2250,7 @@ app.post("/api/shared-files/:sharedFileId/print-jobs", async (req, res, next) =>
     const storedName = `${id}-${safeName}`;
     const fileUrl = `/uploads/${storedName}`;
 
+    await writeStoredFile("print-jobs", storedName, bytes);
     await mkdir(uploadDirectory, { recursive: true });
     await writeFile(join(uploadDirectory, storedName), bytes);
 
@@ -1960,7 +2381,7 @@ async function deleteStudentWithTasks(studentId: string) {
   const tasks = await all<TaskRow>("SELECT * FROM tasks WHERE studentId = ?", [studentId]);
   for (const task of tasks) {
     await run("DELETE FROM task_files WHERE taskId = ?", [task.id]);
-    await run("DELETE FROM parent_exports WHERE taskId = ?", [task.id]);
+    await deleteParentExportsForTask(task.id);
     await run("DELETE FROM tasks WHERE id = ?", [task.id]);
   }
   await run("DELETE FROM students WHERE id = ?", [studentId]);
@@ -2443,7 +2864,7 @@ app.delete("/api/tasks/:taskId", async (req, res, next) => {
     }
 
     await run("DELETE FROM task_files WHERE taskId = ?", [taskId]);
-    await run("DELETE FROM parent_exports WHERE taskId = ?", [taskId]);
+    await deleteParentExportsForTask(taskId);
     await run("DELETE FROM tasks WHERE id = ?", [taskId]);
     res.status(204).send();
   } catch (error) {
@@ -2651,7 +3072,6 @@ app.get("/api/task-files/:fileId/content", async (req, res, next) => {
     }
 
     res.setHeader("Content-Type", file.fileType || "application/octet-stream");
-    res.setHeader("Content-Length", String(bytes.length));
     res.setHeader("Cache-Control", "private, max-age=3600");
     res.setHeader(
       "Content-Disposition",
@@ -2659,7 +3079,7 @@ app.get("/api/task-files/:fileId/content", async (req, res, next) => {
         normalizeUploadedFileName(file.name, "attachment")
       )}`
     );
-    res.end(bytes);
+    res.send(bytes);
   } catch (error) {
     next(error);
   }
@@ -2680,7 +3100,7 @@ app.delete("/api/task-files/:fileId", async (req, res, next) => {
     }
 
     await run("DELETE FROM task_files WHERE id = ?", [fileId]);
-    await run("DELETE FROM parent_exports WHERE taskId = ?", [existing.taskId]);
+    await deleteParentExportsForTask(existing.taskId);
     await writeAuditLog({
       action: "task_file_deleted",
       entityType: "task",
@@ -2726,6 +3146,7 @@ app.post("/api/print-jobs", upload.single("file"), async (req, res, next) => {
     const storedName = `${id}-${safeName}`;
     const fileUrl = `/uploads/${storedName}`;
 
+    await writeStoredFile("print-jobs", storedName, req.file.buffer);
     await mkdir(uploadDirectory, { recursive: true });
     await writeFile(join(uploadDirectory, storedName), req.file.buffer);
 
@@ -2793,6 +3214,7 @@ app.delete("/api/print-jobs/:jobId", async (req, res, next) => {
     if (existing.fileUrl.startsWith("/uploads/")) {
       const storedName = basename(existing.fileUrl.replace("/uploads/", ""));
       await unlink(join(uploadDirectory, storedName)).catch(() => undefined);
+      await deleteStoredFile("print-jobs", storedName).catch(() => false);
     }
 
     await run("DELETE FROM print_jobs WHERE id = ?", [jobId]);
@@ -2878,16 +3300,11 @@ app.get("/api/students/:studentId/daily-feedback.pdf", async (req, res, next) =>
           tasks.map((task) => task.id)
         )
       : [];
-    const taskFilesWithImageData = await attachDailyFeedbackImageData(taskFiles);
-    const cacheKey = createDailyFeedbackCacheKey({ student, tasks, taskFiles: taskFilesWithImageData, date });
-    const cachedPdf = dailyFeedbackPdfCache.get(cacheKey);
-    const pdf =
-      cachedPdf && cachedPdf.expiresAt > Date.now()
-        ? cachedPdf.pdf
-        : await createDailyFeedbackPdf({ student, tasks, taskFiles: taskFilesWithImageData, date });
-    if (!cachedPdf || cachedPdf.expiresAt <= Date.now()) {
-      rememberDailyFeedbackPdf(cacheKey, pdf);
-    }
+    const cacheKey = createDailyFeedbackCacheKey({ student, tasks, taskFiles, date });
+    const pdf = await getDailyFeedbackPdf(cacheKey, async () => {
+      const taskFilesWithImageData = await attachDailyFeedbackImageData(taskFiles);
+      return createDailyFeedbackPdf({ student, tasks, taskFiles: taskFilesWithImageData, date });
+    });
     const fileName = `${sanitizeExportFileName(student.name, "学生")}-${date}-当日全部作业反馈.pdf`;
 
     res.setHeader("Content-Type", "application/pdf");

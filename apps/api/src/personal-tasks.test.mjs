@@ -16,7 +16,7 @@ test("personal task persistence is isolated from teaching tables", () => {
   assert.match(database, /isPriority/);
   assert.match(database, /category/);
   assert.match(database, /ensureSqliteColumn\(db, "personal_tasks", "isPriority"/);
-  assert.match(database, /ensureMysqlColumn\(pool, "personal_tasks", "isPriority"/);
+  assert.match(database, /\["personal_tasks", "isPriority", "TINYINT NOT NULL DEFAULT 0"\]/);
   assert.match(server, /defaultPersonalCalendarOwnerId = "bill"/);
   assert.match(server, /z\.enum\(\["bill", "kevin", "lan", "monica"\]\)/);
   assert.match(server, /app\.get\("\/api\/personal-tasks"/);
@@ -43,6 +43,33 @@ test("personal task mutations validate and scope records to the private owner", 
   assert.match(server, /WHERE id = \? AND ownerId = \?/);
   assert.match(server, /owner: personalCalendarOwnerIdSchema\.default/);
   assert.match(database, /UPDATE personal_tasks SET ownerId/);
+});
+
+test("personal task mutations do not invalidate the unrelated teaching dashboard", () => {
+  const routeStarts = [
+    'app.post("/api/personal-tasks"',
+    'app.patch("/api/personal-tasks/:taskId"',
+    'app.post("/api/personal-test-subtasks"',
+    'app.patch("/api/personal-test-subtasks/:subtaskId"',
+    'app.delete("/api/personal-test-subtasks/:subtaskId"',
+    'app.delete("/api/personal-tasks/:taskId"'
+  ];
+  for (const routeStart of routeStarts) {
+    const routeIndex = server.indexOf(routeStart);
+    assert.notEqual(routeIndex, -1, `route exists: ${routeStart}`);
+    const nextRouteIndex = server.indexOf("\napp.", routeIndex + routeStart.length);
+    const routeBody = server.slice(routeIndex, nextRouteIndex === -1 ? undefined : nextRouteIndex);
+    assert.doesNotMatch(routeBody, /touchDashboardVersion\(/, `${routeStart} must not bump teaching dashboard version`);
+  }
+});
+
+test("personal task calendar reads accept an inclusive bounded date range and retain the legacy month query", () => {
+  assert.match(server, /startDate: z\.string\(\)\.regex\(\/\^\\d\{4\}-\\d\{2\}-\\d\{2\}\$\/\)\.optional\(\)/);
+  assert.match(server, /endDate: z\.string\(\)\.regex\(\/\^\\d\{4\}-\\d\{2\}-\\d\{2\}\$\/\)\.optional\(\)/);
+  assert.match(server, /date range cannot be combined with month/);
+  assert.match(server, /date range must be at most 31 days/);
+  assert.match(server, /date >= \? AND date <= \?/);
+  assert.match(server, /ORDER BY date ASC, completed ASC, createdAt ASC/);
 });
 
 test("MySQL requests share schema initialization and retry it after initialization failure", () => {
