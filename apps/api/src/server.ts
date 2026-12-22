@@ -15,6 +15,7 @@ import { createJsonCompressionMiddleware } from "./response-compression.js";
 import { createReadSingleFlight } from "./read-single-flight.js";
 import { dashboardVisibleTasksSql } from "./dashboard-visible-tasks.js";
 import { archiveHandler, archiveVerifier, completedRetentionDays, openArchiveStore } from "./teaching-archive.js";
+import { portalAccess, type VerifyPortalSession } from "./portal-access.js";
 import { deleteStoredFile, readStoredFile, writeStoredFile } from "./cloud-storage.js";
 
 type Priority = "high" | "medium" | "low";
@@ -197,18 +198,17 @@ const allowedOrigins = (process.env.WEB_ORIGIN ?? "http://localhost:5173")
   .map((origin) => origin.trim())
   .filter(Boolean);
 
-app.use(
-  cors({
-    exposedHeaders: ["Content-Disposition"],
-    origin(origin, callback) {
-      if (!origin || allowedOrigins.includes("*") || allowedOrigins.includes(origin)) {
-        callback(null, true);
-        return;
-      }
-      callback(new Error(`Origin ${origin} is not allowed by CORS`));
+const portalCors = cors({
+  exposedHeaders: ["Content-Disposition"],
+  origin(origin, callback) {
+    if (!origin || allowedOrigins.includes("*") || allowedOrigins.includes(origin)) {
+      callback(null, true);
+      return;
     }
-  })
-);
+    callback(new Error(`Origin ${origin} is not allowed by CORS`));
+  }
+});
+app.use(portalCors);
 app.use(createJsonCompressionMiddleware());
 app.use(express.json());
 app.use("/uploads", express.static(uploadDirectory));
@@ -2385,15 +2385,19 @@ app.delete("/api/student-groups/:groupName", async (req, res, next) => {
 app.get("/api/tasks/:taskId/files", async (req, res, next) => {
   try {
     const taskId = String(req.params.taskId);
-    const task = await get<TaskRow>("SELECT id FROM tasks WHERE id = ?", [taskId]);
+    const studentId = res.locals?.portalStudentId;
+    const task = studentId
+      ? await get<TaskRow>("SELECT id FROM tasks WHERE id = ? AND studentId = ?", [taskId, studentId])
+      : await get<TaskRow>("SELECT id FROM tasks WHERE id = ?", [taskId]);
     if (!task) {
       res.status(404).json({ message: "Task not found" });
       return;
     }
 
     const files = await all<TaskFileRow>(
-      "SELECT id, taskId, uploaderId, uploaderRole, name, fileType, url, fileSize, createdAt FROM task_files WHERE taskId = ? ORDER BY createdAt ASC",
-      [taskId]
+      "SELECT id, taskId, uploaderId, uploaderRole, name, fileType, url, fileSize, createdAt FROM task_files WHERE taskId = ?" +
+      (studentId ? " AND taskId IN (SELECT id FROM tasks WHERE studentId = ?)" : "") + " ORDER BY createdAt ASC",
+      studentId ? [taskId, studentId] : [taskId]
     );
     res.json(files.map(mapTaskFile));
   } catch (error) {
@@ -2912,7 +2916,11 @@ app.post("/api/tasks/:taskId/files", upload.single("file"), async (req, res, nex
 
 app.get("/api/task-files/:fileId/content", async (req, res, next) => {
   try {
-    const file = await get<TaskFileRow>("SELECT * FROM task_files WHERE id = ?", [String(req.params.fileId)]);
+    const studentId = res.locals?.portalStudentId;
+    const fileId = String(req.params.fileId);
+    const file = studentId
+      ? await get<TaskFileRow>("SELECT * FROM task_files WHERE id = ? AND taskId IN (SELECT id FROM tasks WHERE studentId = ?)", [fileId, studentId])
+      : await get<TaskFileRow>("SELECT * FROM task_files WHERE id = ?", [fileId]);
     if (!file) {
       res.status(404).json({ message: "File not found" });
       return;
@@ -2925,7 +2933,7 @@ app.get("/api/task-files/:fileId/content", async (req, res, next) => {
     }
 
     res.setHeader("Content-Type", file.fileType || "application/octet-stream");
-    res.setHeader("Cache-Control", "private, max-age=3600");
+    res.setHeader("Cache-Control", studentId ? "private, no-store" : "private, max-age=3600");
     res.setHeader(
       "Content-Disposition",
       `${file.fileType.startsWith("image/") || file.fileType === "application/pdf" ? "inline" : "attachment"}; filename*=UTF-8''${encodeURIComponent(
@@ -3179,6 +3187,14 @@ app.use((error: unknown, _req: express.Request, res: express.Response, _next: ex
   console.error(error);
   res.status(500).json({ message: "Internal server error" });
 });
+
+// Isolated entry point until the existing clients can supply verified sessions.
+// Mount only this wrapper, never the unguarded app alongside it.
+export function createProtectedApi(verify: VerifyPortalSession) {
+  const protectedApi = express();
+  protectedApi.use(portalCors, express.json(), portalAccess(verify, readDashboardVersion), app);
+  return protectedApi;
+}
 
 export function startServer() {
   return app.listen(port, host, () => {
