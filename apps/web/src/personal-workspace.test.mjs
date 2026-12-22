@@ -86,9 +86,11 @@ test("personal workspace keeps calendar, priorities, and responsive styling sepa
   assert.doesNotMatch(styles, /personal-owner-selector|personal-owner-password/);
 });
 
-test("fan long press has a single one-second secret entry without removing wind controls", () => {
+test("winter long press uses the five-second calendar threshold without removing wind controls", async () => {
   assert.match(hero, /onSecretLongPress/);
-  assert.match(hero, /window\.setTimeout\([\s\S]+?, 1000\)/);
+  const motion = await readFile(new URL("./winterSceneMotion.ts", root), "utf8");
+  assert.match(motion, /export const WINTER_CALENDAR_LONG_PRESS_MS = 5000;/);
+  assert.match(hero, /secretLongPressTimerRef\.current = window\.setTimeout\([\s\S]+?, WINTER_CALENDAR_LONG_PRESS_MS\)/);
   assert.match(hero, /onPointerUp/);
   assert.match(hero, /onPointerLeave/);
   assert.match(hero, /onPointerCancel/);

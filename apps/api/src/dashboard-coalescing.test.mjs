@@ -13,7 +13,7 @@ const all = async sql => {
     if (blockFirst) { blockFirst = false; await gate; }
     return [{ id: 'teacher', name: 'Teacher', role: 'teacher', createdAt: '' }];
   }
-  if (sql.includes('FROM students') && sql.includes('INNER JOIN users')) return [{ id: 'student', teacherId: 'teacher', name: 'Student' }];
+  if (!sql.includes('FROM tasks') && sql.includes('FROM students') && sql.includes('INNER JOIN users')) return [{ id: 'student', teacherId: 'teacher', name: 'Student' }];
   if (sql.includes('FROM tasks') && sql.includes('ORDER BY createdAt ASC')) return [{ id: 'task', studentId: 'student', title, type: 'reading', priority: 'high', dueDate: '', status: 'not_started', requiresParentExport: 0, createdAt: '', updatedAt: '' }];
   return [];
 };
