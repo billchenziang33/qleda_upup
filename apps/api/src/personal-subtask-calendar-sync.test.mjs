@@ -112,11 +112,22 @@ async function applyStatement(sql, params) {
     return;
   }
   if (sql.includes("DELETE FROM personal_test_subtasks")) {
+    if (sql.includes("testTaskId = ?")) {
+      for (const [id,child] of subtasks) if (child.ownerId===params[0] && child.testTaskId===params[1]) subtasks.delete(id);
+      return;
+    }
     const [id, ownerId] = params;
     if (subtasks.get(id)?.ownerId === ownerId) subtasks.delete(id);
     return;
   }
   if (sql.includes("DELETE FROM personal_tasks")) {
+    if (sql.includes("SELECT CONCAT")) {
+      for (const child of subtasks.values()) {
+        const linked = params[1]+child.id;
+        if (child.ownerId===params[2] && child.testTaskId===params[3] && calendarTasks.get(linked)?.ownerId===params[0]) calendarTasks.delete(linked);
+      }
+      return;
+    }
     const ownerId = sql.includes("id IN") ? params[0] : params[1];
     const ids = sql.includes("id IN") ? params.slice(1) : [params[0]];
     for (const id of ids) {
@@ -331,6 +342,7 @@ test("deleting a Test Schedule parent removes its linked calendar subtasks", asy
     const removed = await fetch(`${baseUrl}/api/personal-tasks/${parentTask.id}?owner=bill`, { method: "DELETE" });
     assert.equal(removed.status, 204);
     assert.equal(calendarTasks.has(calendarId), false);
+    assert.equal(subtasks.has(created.id), false);
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }

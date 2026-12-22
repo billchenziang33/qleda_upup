@@ -25,6 +25,14 @@ test("SQLite commits linked rows together and rolls back partial writes", async 
   assert.equal((await all("SELECT id FROM personal_test_subtasks WHERE id = ?", [subtaskId])).length, 1);
   assert.equal((await all("SELECT id FROM personal_tasks WHERE id = ? AND category = 'homework'", [calendarTaskId])).length, 1);
 
+  const missing = new Error("missing parent");
+  await assert.rejects(runTransaction([
+    {sql:"SELECT id FROM personal_tasks WHERE id = ?",params:[calendarTaskId],requireRow:missing},
+    {sql:"UPDATE personal_tasks SET completed = 1 WHERE id = ?",params:[calendarTaskId]},
+    {sql:"SELECT id FROM personal_tasks WHERE id = ?",params:[testTaskId],requireRow:missing}
+  ]), error=>error===missing);
+  assert.equal((await all("SELECT completed FROM personal_tasks WHERE id = ?",[calendarTaskId]))[0].completed,0);
+
   await assert.rejects(runTransaction([
     {
       sql: "INSERT INTO personal_test_subtasks (id, ownerId, testTaskId, title, completed, createdAt, updatedAt) VALUES (?, ?, ?, ?, 0, ?, ?)",

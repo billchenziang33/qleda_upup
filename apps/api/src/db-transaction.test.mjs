@@ -55,6 +55,16 @@ test("transaction commits all writes on one database connection", async () => {
   ]);
 });
 
+test("a missing parent locks and rolls back before inserting a child", async () => {
+  events.length = 0;
+  const stale = new Error("stale parent");
+  await assert.rejects(runTransaction([
+    {sql:"SELECT id FROM personal_tasks WHERE id = ?",params:["gone"],requireRow:stale},
+    {sql:"INSERT INTO personal_test_subtasks VALUES (?, ?)",params:["stale","bill"]}
+  ]), error=>error===stale);
+  assert.deepEqual(events,["begin","SELECT id FROM personal_tasks WHERE id = ? FOR UPDATE","rollback","release"]);
+});
+
 test("transaction rolls back and releases the connection after a failed write", async () => {
   events.length = 0;
   failOn = "INSERT INTO personal_tasks VALUES (?, ?)";

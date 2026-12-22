@@ -9,7 +9,7 @@ import type { ArchiveTx } from "./teaching-archive.js";
 import type { ResultSetHeader } from "mysql2/promise";
 
 export type RowValue = string | number | null;
-export type DatabaseStatement = { sql: string; params?: RowValue[] };
+export type DatabaseStatement = { sql: string; params?: RowValue[]; requireRow?: Error };
 
 const databasePath = fileURLToPath(new URL("../data/qleda.sqlite", import.meta.url));
 const localWasmPath = fileURLToPath(new URL("../node_modules/sql.js/dist/sql-wasm.wasm", import.meta.url));
@@ -687,7 +687,12 @@ export async function runTransaction(statements: DatabaseStatement[]) {
           transactionStarted = true;
           for (const statement of statements) {
             await observeSql(async () => {
-              await connection.execute(statement.sql, statement.params ?? []);
+              if (statement.requireRow) {
+                const [rows] = await connection.execute<RowDataPacket[]>(statement.sql + " FOR UPDATE", statement.params ?? []);
+                if (!rows.length) throw statement.requireRow;
+              } else {
+                await connection.execute(statement.sql, statement.params ?? []);
+              }
             });
           }
           await connection.commit();
@@ -709,7 +714,19 @@ export async function runTransaction(statements: DatabaseStatement[]) {
       const db = await getSqliteDatabase();
       db.run("BEGIN TRANSACTION");
       try {
-        for (const statement of statements) db.run(statement.sql, statement.params ?? []);
+        for (const statement of statements) {
+          if (statement.requireRow) {
+            const query = db.prepare(statement.sql);
+            try {
+              query.bind(statement.params ?? []);
+              if (!query.step()) throw statement.requireRow;
+            } finally {
+              query.free();
+            }
+          } else {
+            db.run(statement.sql, statement.params ?? []);
+          }
+        }
         db.run("COMMIT");
         saveSqliteDatabase();
       } catch (error) {

@@ -1689,9 +1689,11 @@ app.get("/api/personal-test-subtasks", async (req, res, next) => {
 });
 
 app.post("/api/personal-test-subtasks", async (req, res, next) => {
+  const changed = new Error("Test task changed");
   try {
     const payload = personalTestSubtaskCreateSchema.parse(req.body);
-    if (!await getOwnedTestTask(payload.testTaskId, payload.owner)) {
+    const parent = await getOwnedTestTask(payload.testTaskId, payload.owner);
+    if (!parent) {
       res.status(404).json({ message: "Test task not found" });
       return;
     }
@@ -1709,13 +1711,19 @@ app.post("/api/personal-test-subtasks", async (req, res, next) => {
         params: [getCalendarTaskIdForSubtask(id), payload.owner, payload.title, payload.date, timestamp, timestamp]
       });
     }
-    await runTransaction(statements);
+    // Serialize a new linked pair with deletion of the same parent.
+    await runTransaction([{
+      sql: "SELECT id FROM personal_tasks WHERE id = ? AND ownerId = ? AND isPriority = 0 AND title = ? AND COALESCE(category, '') = ?",
+      params: [parent.id, payload.owner, parent.title, parent.category ?? ""],
+      requireRow: changed
+    }, ...statements]);
     const saved = await get<PersonalTestSubtaskRow>(
       "SELECT id, ownerId, testTaskId, title, completed, createdAt, updatedAt FROM personal_test_subtasks WHERE id = ? AND ownerId = ?",
       [id, payload.owner]
     );
     res.status(201).json(saved ? { ...mapPersonalTestSubtask(saved), date: payload.date ?? null } : null);
   } catch (error) {
+    if (error === changed) { res.status(409).json({ message: changed.message }); return; }
     next(error);
   }
 });
@@ -1808,17 +1816,16 @@ app.delete("/api/personal-tasks/:taskId", async (req, res, next) => {
         params: [linkedSubtaskId, owner]
       });
     } else if (!existing.isPriority && getPersonalTaskEffectiveCategory(existing) === "test") {
-      const childSubtasks = await all<Pick<PersonalTestSubtaskRow, "id">>(
-        "SELECT id FROM personal_test_subtasks WHERE ownerId = ? AND testTaskId = ?",
-        [owner, taskId]
-      );
-      const linkedIds = childSubtasks.map((subtask) => getCalendarTaskIdForSubtask(subtask.id));
-      if (linkedIds.length) {
-        statements.push({
-          sql: `DELETE FROM personal_tasks WHERE ownerId = ? AND id IN (${linkedIds.map(() => "?").join(", ")})`,
-          params: [owner, ...linkedIds]
-        });
-      }
+      // Resolve children after acquiring the parent lock, not in a pre-transaction read.
+      statements.push({
+        sql: `DELETE FROM personal_tasks WHERE ownerId = ? AND id IN (
+                SELECT CONCAT(?, id) FROM personal_test_subtasks WHERE ownerId = ? AND testTaskId = ?
+              )`,
+        params: [owner, getCalendarTaskIdForSubtask(""), owner, taskId]
+      }, {
+        sql: "DELETE FROM personal_test_subtasks WHERE ownerId = ? AND testTaskId = ?",
+        params: [owner, taskId]
+      });
     }
     await runTransaction(statements);
     res.status(204).send();
