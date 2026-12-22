@@ -740,13 +740,25 @@ function mapPersonalTestSubtask(subtask: PersonalTestSubtaskRow) {
   return { ...mapped, completed: Boolean(subtask.completed) };
 }
 
+const subtaskCalendarPrefix = "subtask-calendar-";
+
 function getCalendarTaskIdForSubtask(subtaskId: string) {
-  return `subtask-calendar-${subtaskId}`;
+  return subtaskCalendarPrefix + subtaskId;
 }
 
 function getSubtaskIdForCalendarTask(taskId: string) {
-  const prefix = "subtask-calendar-";
-  return taskId.startsWith(prefix) ? taskId.slice(prefix.length) : null;
+  return taskId.startsWith(subtaskCalendarPrefix) ? taskId.slice(subtaskCalendarPrefix.length) : null;
+}
+
+function readSubtasksWithDates(owner: string, ids: string[]) {
+  return all<PersonalTestSubtaskRow & { date: string | null }>(
+    `SELECT s.id, s.ownerId, s.testTaskId, s.title, s.completed, s.createdAt, s.updatedAt, p.date
+     FROM personal_test_subtasks s
+     LEFT JOIN personal_tasks p ON p.id = CONCAT(?, s.id) AND p.ownerId = s.ownerId
+     WHERE s.ownerId = ? AND s.testTaskId IN (${ids.map(() => "?").join(", ")})
+     ORDER BY s.testTaskId ASC, s.completed ASC, s.createdAt ASC`,
+    [subtaskCalendarPrefix, owner, ...ids]
+  );
 }
 
 async function getOwnedTestTask(testTaskId: string, ownerId: string) {
@@ -1645,26 +1657,12 @@ app.get("/api/personal-test-subtasks", async (req, res, next) => {
         return;
       }
 
-      const subtasks = await all<PersonalTestSubtaskRow>(
-        `SELECT id, ownerId, testTaskId, title, completed, createdAt, updatedAt
-         FROM personal_test_subtasks
-         WHERE ownerId = ? AND testTaskId IN (${testTaskIds.map(() => "?").join(", ")})
-         ORDER BY testTaskId ASC, completed ASC, createdAt ASC`,
-        [owner, ...testTaskIds]
-      );
-      const calendarIds = subtasks.map((subtask) => getCalendarTaskIdForSubtask(subtask.id));
-      const linkedTasks = calendarIds.length
-        ? await all<Pick<PersonalTaskRow, "id" | "date">>(
-            `SELECT id, date FROM personal_tasks WHERE ownerId = ? AND id IN (${calendarIds.map(() => "?").join(", ")})`,
-            [owner, ...calendarIds]
-          )
-        : [];
-      const datesByTaskId = new Map(linkedTasks.map((task) => [task.id, task.date]));
+      const subtasks = await readSubtasksWithDates(owner, testTaskIds);
       const grouped = Object.fromEntries(testTaskIds.map((id) => [id, [] as Array<ReturnType<typeof mapPersonalTestSubtask> & { date: string | null }>]));
       for (const subtask of subtasks) {
         grouped[subtask.testTaskId]?.push({
           ...mapPersonalTestSubtask(subtask),
-          date: datesByTaskId.get(getCalendarTaskIdForSubtask(subtask.id)) ?? null
+          date: subtask.date
         });
       }
       res.json(grouped);
@@ -1675,25 +1673,8 @@ app.get("/api/personal-test-subtasks", async (req, res, next) => {
       res.status(404).json({ message: "Test task not found" });
       return;
     }
-    const subtasks = await all<PersonalTestSubtaskRow>(
-      `SELECT id, ownerId, testTaskId, title, completed, createdAt, updatedAt
-       FROM personal_test_subtasks
-       WHERE ownerId = ? AND testTaskId = ?
-       ORDER BY completed ASC, createdAt ASC`,
-      [owner, testTaskId]
-    );
-    const calendarIds = subtasks.map((subtask) => getCalendarTaskIdForSubtask(subtask.id));
-    const linkedTasks = calendarIds.length
-      ? await all<Pick<PersonalTaskRow, "id" | "date">>(
-          `SELECT id, date FROM personal_tasks WHERE ownerId = ? AND id IN (${calendarIds.map(() => "?").join(", ")})`,
-          [owner, ...calendarIds]
-        )
-      : [];
-    const datesByTaskId = new Map(linkedTasks.map((task) => [task.id, task.date]));
-    res.json(subtasks.map((subtask) => ({
-      ...mapPersonalTestSubtask(subtask),
-      date: datesByTaskId.get(getCalendarTaskIdForSubtask(subtask.id)) ?? null
-    })));
+    const subtasks = await readSubtasksWithDates(owner, [testTaskId]);
+    res.json(subtasks.map(mapPersonalTestSubtask));
   } catch (error) {
     next(error);
   }
@@ -1832,7 +1813,7 @@ app.delete("/api/personal-tasks/:taskId", async (req, res, next) => {
         sql: `DELETE FROM personal_tasks WHERE ownerId = ? AND id IN (
                 SELECT CONCAT(?, id) FROM personal_test_subtasks WHERE ownerId = ? AND testTaskId = ?
               )`,
-        params: [owner, getCalendarTaskIdForSubtask(""), owner, taskId]
+        params: [owner, subtaskCalendarPrefix, owner, taskId]
       }, {
         sql: "DELETE FROM personal_test_subtasks WHERE ownerId = ? AND testTaskId = ?",
         params: [owner, taskId]

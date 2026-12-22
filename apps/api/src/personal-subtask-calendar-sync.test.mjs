@@ -44,6 +44,11 @@ async function get(sql, params = []) {
 
 async function all(sql, params = []) {
   if (sql.includes("FROM personal_test_subtasks")) {
+    if (sql.includes("LEFT JOIN personal_tasks")) {
+      const [prefix, owner, ...ids] = params;
+      assert.equal(prefix,"subtask-calendar-");
+      return [...subtasks.values()].filter(row=>row.ownerId===owner && ids.includes(row.testTaskId)).map(asSubtask);
+    }
     if (sql.includes("testTaskId IN")) {
       const requestedIds = new Set(params.slice(1));
       return [...subtasks.values()]
