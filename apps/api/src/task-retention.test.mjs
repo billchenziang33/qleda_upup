@@ -4,26 +4,13 @@ import test from "node:test";
 
 const server = await readFile(new URL("./server.ts", import.meta.url), "utf8");
 
-test("completed teacher/student tasks retain the existing two-day rule", () => {
+test("dashboard retains its two-day display, without starting a retention delete", () => {
   assert.match(server, /oldCompletedTaskRetentionDays = 2/);
-  assert.match(server, /status = 'completed' AND dueDate <> '' AND dueDate < \?/);
-});
-
-test("unfinished teacher/student tasks are cleaned only after five due-date days", () => {
-  assert.match(server, /oldIncompleteTaskRetentionDays = 5/);
-  const cleanup = server.match(/async function cleanupOldIncompleteTasks\(\) \{([\s\S]*?)\n\}/)?.[1] ?? "";
-  assert.match(cleanup, /status <> 'completed' AND dueDate <> '' AND dueDate < \?/);
-  assert.match(cleanup, /DELETE FROM task_files/);
-  assert.match(cleanup, /DELETE FROM parent_exports/);
-  assert.match(cleanup, /DELETE FROM tasks/);
-  assert.doesNotMatch(cleanup, /personal_tasks/);
-  assert.match(server, /await cleanupOldIncompleteTasks\(\)/);
-  const maintenance = server.match(/dashboardMaintenancePromise = \(async \(\) => \{([\s\S]*?)\n  \}\)\(\)/)?.[1] ?? "";
-  const completedCleanupIndex = maintenance.indexOf("await cleanupOldCompletedTasks()");
-  const evidenceReconciliationIndex = maintenance.indexOf("await reconcileTaskEvidenceIfDue()");
-  const incompleteCleanupIndex = maintenance.indexOf("await cleanupOldIncompleteTasks()");
-  assert.ok(completedCleanupIndex >= 0 && completedCleanupIndex < evidenceReconciliationIndex);
-  assert.ok(evidenceReconciliationIndex >= 0 && evidenceReconciliationIndex < incompleteCleanupIndex);
+  assert.match(server, /countTasksWithinDays\(visibleTasks, oldCompletedTaskRetentionDays\)/);
+  const maintenance = server.match(/function scheduleDashboardMaintenance\(\) \{([\s\S]*?)\n\}/)?.[1] ?? "";
+  assert.match(maintenance, /await reconcileTaskEvidenceIfDue\(\)/);
+  assert.doesNotMatch(maintenance, /cleanup|archive|delete|unlink/i);
+  assert.doesNotMatch(server, /cleanupOld(Completed|Incomplete)Tasks|DELETE FROM tasks WHERE status/);
 });
 
 test("task-evidence fallback reconciliation is throttled while task writes still update status immediately", () => {

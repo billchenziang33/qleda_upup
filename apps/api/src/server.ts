@@ -181,17 +181,11 @@ const host = process.env.HOST ?? "0.0.0.0";
 const uploadDirectory = fileURLToPath(new URL("../data/uploads", import.meta.url));
 const exportDirectory = fileURLToPath(new URL("../data/exports", import.meta.url));
 const oldCompletedTaskRetentionDays = 2;
-const oldIncompleteTaskRetentionDays = 5;
-const oldCompletedTaskCleanupIntervalMs = 12 * 60 * 60 * 1000;
 const taskEvidenceReconciliationIntervalMs = 12 * 60 * 60 * 1000;
 const defaultPersonalCalendarOwnerId = "bill";
 const personalCalendarOwnerIdSchema = z.enum(["bill", "kevin", "lan", "monica"]);
 const dashboardResponseCacheTtlMs = 15 * 1000;
 const dashboardMaintenanceIntervalMs = 60 * 1000;
-let oldCompletedTaskCleanupAt = 0;
-let oldCompletedTaskCleanupPromise: Promise<void> | null = null;
-let oldIncompleteTaskCleanupAt = 0;
-let oldIncompleteTaskCleanupPromise: Promise<void> | null = null;
 let taskEvidenceReconciliationAt = 0;
 let dashboardMaintenanceAt = 0;
 let dashboardMaintenancePromise: Promise<void> | null = null;
@@ -515,10 +509,6 @@ function subtractDays(days: number) {
   return new Date(Date.now() - days * 24 * 60 * 60 * 1000);
 }
 
-function getOldCompletedTaskCutoffDate() {
-  return subtractDays(oldCompletedTaskRetentionDays).toISOString().slice(0, 10);
-}
-
 function countTasksWithinDays(tasks: Pick<TaskRow, "dueDate">[], days: number) {
   const cutoffDate = subtractDays(days);
   cutoffDate.setHours(0, 0, 0, 0);
@@ -656,162 +646,14 @@ async function reconcileTaskEvidenceIfDue() {
   taskEvidenceReconciliationAt = Date.now();
 }
 
-async function cleanupOldCompletedTasks() {
-  const startedAt = Date.now();
-  if (oldCompletedTaskCleanupPromise) return oldCompletedTaskCleanupPromise;
-  if (startedAt - oldCompletedTaskCleanupAt < oldCompletedTaskCleanupIntervalMs) return;
-
-  let cleanupSucceeded = false;
-  oldCompletedTaskCleanupPromise = (async () => {
-    const cutoffDate = getOldCompletedTaskCutoffDate();
-    const expiredTasks = await all<Pick<TaskRow, "id">>(
-      "SELECT id FROM tasks WHERE status = 'completed' AND dueDate <> '' AND dueDate < ?",
-      [cutoffDate]
-    );
-    if (!expiredTasks.length) {
-      cleanupSucceeded = true;
-      return;
-    }
-
-    const taskIds = expiredTasks.map((task) => task.id);
-    const [taskFiles, parentExports] = await Promise.all([
-      all<Pick<TaskFileRow, "id" | "taskId" | "url">>(
-        `SELECT id, taskId, url
-         FROM task_files
-         WHERE taskId IN (
-           SELECT id
-           FROM tasks
-           WHERE status = 'completed' AND dueDate <> '' AND dueDate < ?
-         )`,
-        [cutoffDate]
-      ),
-      all<{ id: string; taskId: string; imageUrl: string }>(
-        `SELECT id, taskId, imageUrl
-         FROM parent_exports
-         WHERE taskId IN (
-           SELECT id
-           FROM tasks
-           WHERE status = 'completed' AND dueDate <> '' AND dueDate < ?
-         )`,
-        [cutoffDate]
-      )
-    ]);
-
-    await Promise.all([
-      ...taskFiles.map((file) => deleteStoredAppFile(file.url, "/uploads/", uploadDirectory)),
-      ...parentExports.map((item) => deleteStoredAppFile(item.imageUrl, "/exports/", exportDirectory))
-    ]);
-
-    const expiredTaskSubquery = `
-      SELECT id
-      FROM tasks
-      WHERE status = 'completed' AND dueDate <> '' AND dueDate < ?
-    `;
-
-    await run(`DELETE FROM audit_logs WHERE entityType = 'task' AND entityId IN (${expiredTaskSubquery})`, [cutoffDate]);
-    await run(`DELETE FROM parent_exports WHERE taskId IN (${expiredTaskSubquery})`, [cutoffDate]);
-    await run(`DELETE FROM task_files WHERE taskId IN (${expiredTaskSubquery})`, [cutoffDate]);
-    await run("DELETE FROM tasks WHERE status = 'completed' AND dueDate <> '' AND dueDate < ?", [cutoffDate]);
-
-    await writeAuditLog({
-      actor: "system",
-      action: "old_completed_tasks_cleaned",
-      entityType: "task",
-      entityId: `cleanup-before-${cutoffDate}`,
-      detail: `Deleted ${taskIds.length} completed tasks older than ${oldCompletedTaskRetentionDays} days and ${taskFiles.length} related files`
-    });
-    cleanupSucceeded = true;
-  })()
-    .catch((error) => {
-      console.error("Failed to cleanup old completed tasks", error);
-    })
-    .finally(() => {
-      if (cleanupSucceeded) oldCompletedTaskCleanupAt = Date.now();
-      oldCompletedTaskCleanupPromise = null;
-    });
-
-  return oldCompletedTaskCleanupPromise;
-}
-
-async function cleanupOldIncompleteTasks() {
-  const startedAt = Date.now();
-  if (oldIncompleteTaskCleanupPromise) return oldIncompleteTaskCleanupPromise;
-  if (startedAt - oldIncompleteTaskCleanupAt < oldCompletedTaskCleanupIntervalMs) return;
-
-  let cleanupSucceeded = false;
-  oldIncompleteTaskCleanupPromise = (async () => {
-    const cutoffDate = subtractDays(oldIncompleteTaskRetentionDays).toISOString().slice(0, 10);
-    const expiredTasks = await all<Pick<TaskRow, "id">>(
-      "SELECT id FROM tasks WHERE status <> 'completed' AND dueDate <> '' AND dueDate < ?",
-      [cutoffDate]
-    );
-    if (!expiredTasks.length) {
-      cleanupSucceeded = true;
-      return;
-    }
-
-    const taskFilesWhere = `taskId IN (
-      SELECT id
-      FROM tasks
-      WHERE status <> 'completed' AND dueDate <> '' AND dueDate < ?
-    )`;
-    const [taskFiles, parentExports] = await Promise.all([
-      all<Pick<TaskFileRow, "id" | "taskId" | "url">>(
-        `SELECT id, taskId, url FROM task_files WHERE ${taskFilesWhere}`,
-        [cutoffDate]
-      ),
-      all<{ id: string; taskId: string; imageUrl: string }>(
-        `SELECT id, taskId, imageUrl FROM parent_exports WHERE taskId IN (
-           SELECT id FROM tasks WHERE status <> 'completed' AND dueDate <> '' AND dueDate < ?
-         )`,
-        [cutoffDate]
-      )
-    ]);
-
-    await Promise.all([
-      ...taskFiles.map((file) => deleteStoredAppFile(file.url, "/uploads/", uploadDirectory)),
-      ...parentExports.map((item) => deleteStoredAppFile(item.imageUrl, "/exports/", exportDirectory))
-    ]);
-
-    const expiredTaskSubquery = `
-      SELECT id
-      FROM tasks
-      WHERE status <> 'completed' AND dueDate <> '' AND dueDate < ?
-    `;
-    await run(`DELETE FROM audit_logs WHERE entityType = 'task' AND entityId IN (${expiredTaskSubquery})`, [cutoffDate]);
-    await run(`DELETE FROM parent_exports WHERE taskId IN (${expiredTaskSubquery})`, [cutoffDate]);
-    await run(`DELETE FROM task_files WHERE taskId IN (${expiredTaskSubquery})`, [cutoffDate]);
-    await run(`DELETE FROM tasks WHERE status <> 'completed' AND dueDate <> '' AND dueDate < ?`, [cutoffDate]);
-
-    await writeAuditLog({
-      actor: "system",
-      action: "old_incomplete_tasks_cleaned",
-      entityType: "task",
-      entityId: `cleanup-before-${cutoffDate}`,
-      detail: `Deleted ${expiredTasks.length} incomplete tasks older than ${oldIncompleteTaskRetentionDays} days and ${taskFiles.length} related files`
-    });
-    cleanupSucceeded = true;
-  })()
-    .catch((error) => {
-      console.error("Failed to cleanup old incomplete tasks", error);
-    })
-    .finally(() => {
-      if (cleanupSucceeded) oldIncompleteTaskCleanupAt = Date.now();
-      oldIncompleteTaskCleanupPromise = null;
-    });
-
-  return oldIncompleteTaskCleanupPromise;
-}
-
+// A dashboard response is not proof that a local archive exists.
 function scheduleDashboardMaintenance() {
   const startedAt = Date.now();
   if (dashboardMaintenancePromise || startedAt - dashboardMaintenanceAt < dashboardMaintenanceIntervalMs) return;
 
   dashboardMaintenanceAt = startedAt;
   dashboardMaintenancePromise = (async () => {
-    await cleanupOldCompletedTasks();
     await reconcileTaskEvidenceIfDue();
-    await cleanupOldIncompleteTasks();
   })()
     .catch((error) => {
       console.error("Failed to run dashboard maintenance", error);

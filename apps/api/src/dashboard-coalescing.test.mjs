@@ -6,8 +6,10 @@ let userReads = 0, title = 'old', dashboardVersionWrites = 0;
 let release;
 let blockFirst = true;
 const gate = new Promise(resolve => { release = resolve; });
+const retentionQueries = [];
 const personal = { id: 'p', ownerId: 'bill', title: 'Test', description: '', date: '2026-10-08', priority: 'high', category: 'test', isPriority: 0, completed: 0, createdAt: '', updatedAt: '' };
 const all = async sql => {
+  if (/SELECT id FROM tasks WHERE status/.test(sql)) retentionQueries.push(sql);
   if (sql.startsWith('SELECT * FROM users')) {
     userReads++;
     if (blockFirst) { blockFirst = false; await gate; }
@@ -43,5 +45,6 @@ test('dashboard requests share a build and personal task writes do not invalidat
     assert.equal(cached.tasks[0].title, 'old');
     assert.equal(userReads, 1);
     assert.equal(dashboardVersionWrites, 0);
+    assert.deepEqual(retentionQueries, [], "neither a dashboard build nor a cache hit runs expiry cleanup");
   } finally { release(); await new Promise(resolve => server.close(resolve)); }
 });
