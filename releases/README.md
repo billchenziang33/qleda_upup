@@ -1,5 +1,18 @@
 # Production record, 2026-12-22
 
+## Calendar release (supersedes the API and web checkpoints below)
+
+- CloudRun qleda-api-126, build 2620603869: v125 isolated package plus
+  only the apps/api/src/server.ts delta of a67ddec. Keep the archive
+  verifier provisioned separately. Do not deploy the entire development tree.
+- Web: run `node releases/calendar-entry.mjs OUTPUT_DIRECTORY` at this
+  revision after installing locked dependencies. The builder verifies the
+  production bundle fingerprint, preserves its UI, and incorporates only
+  the calendar refresh, navigation and five-tap changes. Use the original
+  web-20261211 assets, then overlay assets/index-01f4a7f5c1c9.js and index.html
+  in that order. The previous JS remains available for reverting the HTML.
+- No changes to the database, scheduled jobs, keepalive or API settings.
+
 ## Recovery checkpoints
 
 Branch HEAD is a development candidate, not a production deployment. Select

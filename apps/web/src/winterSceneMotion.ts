@@ -29,7 +29,39 @@ export type WinterEmberMotion = {
 };
 
 export const WINTER_SNOWFLAKE_COUNT = 48;
-export const WINTER_CALENDAR_LONG_PRESS_MS = 5000;
+export function createCalendarTaps() {
+  let count = 0;
+  let last = -Infinity;
+  let down: { id: number; time: number; x: number; y: number } | null = null;
+  function cancel() {
+    count = 0;
+    down = null;
+  }
+  function tap(time: number) {
+    if (time < last || time - last > 700) count = 0;
+    last = time;
+    if (++count !== 5) return false;
+    cancel();
+    return true;
+  }
+  return {
+    cancel, tap,
+    start(event: PointerEvent) {
+      if (event.button !== 0 || !event.isPrimary) return cancel();
+      down = { id: event.pointerId, time: event.timeStamp, x: event.clientX, y: event.clientY };
+    },
+    finish(event: PointerEvent) {
+      const start = down;
+      down = null;
+      if (!start || start.id !== event.pointerId || event.timeStamp - start.time > 500 ||
+          Math.hypot(start.x - event.clientX, start.y - event.clientY) > 24) {
+        cancel();
+        return false;
+      }
+      return tap(event.timeStamp);
+    }
+  };
+}
 
 export function getWinterScenePoint(normalizedX: number, normalizedY: number, viewWidth: number, viewHeight: number) {
   return {

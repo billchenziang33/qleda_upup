@@ -16,13 +16,13 @@ test("reference-card backdrop is limited to the main entrance and leaves the com
 });
 
 test("winter long-press CTA uses the poetic cabin-warmth slogan for both visible and accessible text", () => {
-  assert.match(hero, /aria-label=\{winterScene \? "长按，赴一场炉边暖冬，进入个人日历"/);
+  assert.match(hero, /aria-label=\{winterScene \? "长按，赴一场炉边暖冬，连点五次进入个人日历"/);
   assert.match(hero, /<span>\{winterScene \? "长按，赴一场炉边暖冬"/);
 });
 
-test("calendar navigation timer uses the tested five-second threshold", () => {
-  assert.match(hero, /WINTER_CALENDAR_LONG_PRESS_MS/);
-  assert.match(hero, /}, WINTER_CALENDAR_LONG_PRESS_MS\);/);
+test("calendar uses the tested tap recognizer, not a long-press timer", () => {
+  assert.match(hero, /useState\(createCalendarTaps\)/);
+  assert.doesNotMatch(hero, /WINTER_CALENDAR_LONG_PRESS_MS/);
 });
 
 test("animated fire uses crisp pixel-art texture rather than smooth high-resolution sprites", () => {

@@ -1,9 +1,21 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { WINTER_CALENDAR_LONG_PRESS_MS, WINTER_SNOWFLAKE_COUNT, getWinterEmberMotion, getWinterFlameMotion, getWinterSceneMotion, getWinterScenePoint, getWinterSnowfall } from "./winterSceneMotion.ts";
+import { createCalendarTaps, WINTER_SNOWFLAKE_COUNT, getWinterEmberMotion, getWinterFlameMotion, getWinterSceneMotion, getWinterScenePoint, getWinterSnowfall } from "./winterSceneMotion.ts";
 
-test("calendar entry requires a five-second long press", () => {
-  assert.equal(WINTER_CALENDAR_LONG_PRESS_MS, 5000);
+test("only five consecutive short primary taps enter once; a hold, drag, gap or cancel resets", () => {
+  const taps=createCalendarTaps();
+  const press=(timeStamp, duration=60, move=0)=>{
+    const event={button:0,isPrimary:true,pointerId:timeStamp,clientX:0,clientY:0,timeStamp};
+    taps.start(event);
+    return taps.finish({...event,timeStamp:timeStamp+duration,clientX:move});
+  };
+  for(let i=0;i<4;i++) assert.equal(press(i*200),false);
+  assert.equal(press(800,5500),false);
+  for(let i=0;i<4;i++) assert.equal(press(6500+i*200),false);
+  assert.equal(press(8100),false);
+  assert.equal(press(8300,60,48),false);
+  taps.cancel();
+  assert.deepEqual(Array.from({length:6},(_,i)=>press(8500+i*180)),[false,false,false,false,true,false]);
 });
 
 test("scene anchors map reference-image coordinates into the responsive camera view", () => {

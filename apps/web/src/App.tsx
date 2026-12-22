@@ -1894,7 +1894,7 @@ function App() {
       <section className="top-dashboard">
         <div className="top-dashboard-main">
           <section className="hero-card">
-            <CurtainBrandHero className="teacher-dashboard-curtain" onSecretLongPress={openBillCalendar} />
+            <CurtainBrandHero className="teacher-dashboard-curtain" onCalendarEntry={openBillCalendar} />
             <div className="hero-panel teacher-hero-panel">
               <Sparkles size={28} />
               <strong>今日重点</strong>
@@ -2838,7 +2838,7 @@ function LandingPortal({ onTeacher, onStudent }: { onTeacher: () => void; onStud
   return (
     <main className="app-shell portal-shell">
       <section className="portal-hero">
-        <CurtainBrandHero onSecretLongPress={openBillCalendar} />
+        <CurtainBrandHero onCalendarEntry={openBillCalendar} />
         <div className="portal-choice-panel">
           <p className="eyebrow">Choose Entrance</p>
           <h2>请选择进入身份</h2>

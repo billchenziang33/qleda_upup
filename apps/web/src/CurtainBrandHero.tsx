@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type PointerEvent } from "react";
 import type { Line, LineBasicMaterial, Mesh, Sprite, SpriteMaterial } from "three";
-import { getWinterEmberMotion, getWinterFlameMotion, getWinterSceneMotion, getWinterScenePoint, getWinterSnowfall, WINTER_CALENDAR_LONG_PRESS_MS, WINTER_SNOWFLAKE_COUNT } from "./winterSceneMotion";
+import { getWinterEmberMotion, getWinterFlameMotion, getWinterSceneMotion, getWinterScenePoint, getWinterSnowfall, createCalendarTaps, WINTER_SNOWFLAKE_COUNT } from "./winterSceneMotion";
 
 function createWinterScene(THREE: typeof import("three"), targetCanvas: HTMLCanvasElement, isHeating: () => boolean, useReferencePanel: boolean) {
   const renderer = new THREE.WebGLRenderer({ alpha: true, antialias: true, canvas: targetCanvas, powerPreference: "high-performance" });
@@ -321,12 +321,11 @@ function createCurtainTexture() {
   return canvas;
 }
 
-export function CurtainBrandHero({ className = "", onSecretLongPress, winterScene = true }: { className?: string; onSecretLongPress?: () => void; winterScene?: boolean }) {
+export function CurtainBrandHero({ className = "", onCalendarEntry, winterScene = true }: { className?: string; onCalendarEntry?: () => void; winterScene?: boolean }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const useReferencePanel = winterScene && !className.split(/\s+/).includes("teacher-dashboard-curtain");
   const windActiveRef = useRef(false);
-  const secretLongPressTimerRef = useRef<number | null>(null);
-  const secretLongPressTriggeredRef = useRef(false);
+  const [calendarTaps] = useState(createCalendarTaps);
   const [windActive, setWindActive] = useState(false);
 
   useEffect(() => {
@@ -647,36 +646,25 @@ export function CurtainBrandHero({ className = "", onSecretLongPress, winterScen
     setWindActive(pressed);
   }
 
-  function clearSecretLongPress() {
-    if (secretLongPressTimerRef.current !== null) {
-      window.clearTimeout(secretLongPressTimerRef.current);
-      secretLongPressTimerRef.current = null;
-    }
+  function enterCalendar() {
+    navigator.vibrate?.(12);
+    onCalendarEntry?.();
   }
 
   function handleFanPointerDown(event: PointerEvent<HTMLButtonElement>) {
     event.currentTarget.setPointerCapture(event.pointerId);
-    secretLongPressTriggeredRef.current = false;
-    clearSecretLongPress();
+    calendarTaps.start(event.nativeEvent);
     setFanPressed(true);
-    secretLongPressTimerRef.current = window.setTimeout(() => {
-      secretLongPressTimerRef.current = null;
-      if (secretLongPressTriggeredRef.current) return;
-      secretLongPressTriggeredRef.current = true;
-      navigator.vibrate?.(12);
-      onSecretLongPress?.();
-        }, WINTER_CALENDAR_LONG_PRESS_MS);
   }
 
   function handleFanPointerEnd(event?: PointerEvent<HTMLButtonElement>) {
-    clearSecretLongPress();
     if (event?.currentTarget.hasPointerCapture(event.pointerId)) {
       event.currentTarget.releasePointerCapture(event.pointerId);
     }
     setFanPressed(false);
+    if (!event) calendarTaps.cancel();
+    else if (calendarTaps.finish(event.nativeEvent)) enterCalendar();
   }
-
-  useEffect(() => () => clearSecretLongPress(), []);
 
   const rootClassName = ["curtain-brand-hero", winterScene ? "winter-scene" : "", className, windActive ? "wind-active" : ""].filter(Boolean).join(" ");
 
@@ -690,8 +678,9 @@ export function CurtainBrandHero({ className = "", onSecretLongPress, winterScen
         onPointerDown={handleFanPointerDown}
         onPointerUp={handleFanPointerEnd}
         onPointerCancel={() => handleFanPointerEnd()}
-        onPointerLeave={() => handleFanPointerEnd()}
-        aria-label={winterScene ? "长按，赴一场炉边暖冬，进入个人日历" : "长按小风扇给 QULEDA 幕布吹风"}
+        onPointerLeave={event => { if (event.buttons) handleFanPointerEnd(); }}
+        onClick={event => { if (event.detail === 0 && calendarTaps.tap(event.timeStamp)) enterCalendar(); }}
+        aria-label={winterScene ? "长按，赴一场炉边暖冬，连点五次进入个人日历" : "长按小风扇给 QULEDA 幕布吹风"}
       >
         <span>{winterScene ? "长按，赴一场炉边暖冬" : "长按一下 夏日清凉"}</span>
       </button>

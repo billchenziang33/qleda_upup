@@ -87,17 +87,15 @@ test("personal workspace keeps calendar, priorities, and responsive styling sepa
   assert.doesNotMatch(styles, /personal-owner-selector|personal-owner-password/);
 });
 
-test("winter long press uses the five-second calendar threshold without removing wind controls", async () => {
-  assert.match(hero, /onSecretLongPress/);
-  const motion = await readFile(new URL("./winterSceneMotion.ts", root), "utf8");
-  assert.match(motion, /export const WINTER_CALENDAR_LONG_PRESS_MS = 5000;/);
-  assert.match(hero, /secretLongPressTimerRef\.current = window\.setTimeout\([\s\S]+?, WINTER_CALENDAR_LONG_PRESS_MS\)/);
+test("winter calendar uses taps without removing wind controls", () => {
+  assert.match(hero, /calendarTaps.finish\(event.nativeEvent\)/);
+  assert.doesNotMatch(hero, /secretLongPressTimerRef/);
   assert.match(hero, /onPointerUp/);
   assert.match(hero, /onPointerLeave/);
   assert.match(hero, /onPointerCancel/);
   assert.match(hero, /setFanPressed\(true\)/);
   assert.match(hero, /setFanPressed\(false\)/);
-  assert.equal((app.match(/onSecretLongPress=\{openBillCalendar\}/g) ?? []).length, 2);
+  assert.equal((app.match(/onCalendarEntry=\{openBillCalendar\}/g) ?? []).length, 2);
   assert.match(app, /\?personal=1&owner=bill/);
 });
 
