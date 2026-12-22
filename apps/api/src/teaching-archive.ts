@@ -11,9 +11,9 @@ export type ArchiveTx = {
 };
 type Dependencies = {
   rows: Read;
-  transaction: <T>(work: (tx: ArchiveTx) => Promise<T>) => Promise<T>;
+  transaction?: <T>(work: (tx: ArchiveTx) => Promise<T>) => Promise<T>;
   readExport: (name: string) => Promise<Buffer | null>;
-  invalidate: () => void;
+  invalidate?: () => void;
   clock?: () => number;
 };
 
@@ -36,8 +36,8 @@ export function eligible(task: Row, now: number) {
 }
 
 export function openArchiveStore({ rows, transaction, readExport, invalidate, clock = Date.now }: Dependencies) {
-  async function list() {
-    const now = clock();
+  async function list(includeNextDay = false) {
+    const now = clock() + (includeNextDay ? 86400000 : 0);
     const candidates = await rows(
       "SELECT id, status, dueDate FROM tasks WHERE dueDate <> '' AND " +
       "((status = 'completed' AND dueDate < ?) OR (status <> 'completed' AND dueDate < ?)) ORDER BY dueDate, id",
@@ -46,12 +46,14 @@ export function openArchiveStore({ rows, transaction, readExport, invalidate, cl
     return candidates.filter(task => eligible(task, now)).map(task => task.id);
   }
 
-  async function snapshot(taskId: string, tx?: ArchiveTx) {
+  async function snapshot(taskId: string, tx?: ArchiveTx, includeNextDay = false) {
     const read = tx?.rows ?? rows;
     const lock = tx ? " FOR UPDATE" : "";
     // The parent lock also prevents concurrent child inserts through the existing InnoDB foreign keys.
     const [task] = await read("SELECT * FROM tasks WHERE id = ?" + lock, [taskId]);
-    if (!task || task.id !== taskId || !eligible(task, clock())) throw new HoldTask();
+    // A preview can include tomorrow's batch, never a transaction.
+    const now = clock() + (!tx && includeNextDay ? 86400000 : 0);
+    if (!task || task.id !== taskId || !eligible(task, now)) throw new HoldTask();
     const files = await read("SELECT * FROM task_files WHERE taskId = ? ORDER BY id" + lock, [taskId]);
     const exports = await read("SELECT * FROM parent_exports WHERE taskId = ? ORDER BY id" + lock, [taskId]);
     const audit = await read("SELECT * FROM audit_logs WHERE entityType = 'task' AND entityId = ? ORDER BY id" + lock, [taskId]);
@@ -75,6 +77,7 @@ export function openArchiveStore({ rows, transaction, readExport, invalidate, cl
   }
 
   async function commit(taskId: string, receipt: string) {
+    if (!transaction || !invalidate) throw new HoldTask();
     await transaction(async tx => {
       const current = await snapshot(taskId, tx);
       if (current.digest !== receipt) throw new HoldTask();
@@ -95,14 +98,14 @@ export function openArchiveStore({ rows, transaction, readExport, invalidate, cl
     });
     invalidate();
   }
-  return { list, snapshot, commit };
+  return { list, snapshot, commit: transaction && invalidate ? commit : undefined };
 }
 
 const base = { version: z.literal(1), issuedAt: z.number().int() };
 const taskId = z.string().min(1).max(80);
 const operation = z.discriminatedUnion("action", [
-  z.object({ ...base, action: z.literal("list") }).strict(),
-  z.object({ ...base, action: z.literal("snapshot"), taskId }).strict(),
+  z.object({ ...base, action: z.literal("list"), includeNextDay: z.boolean().optional() }).strict(),
+  z.object({ ...base, action: z.literal("snapshot"), taskId, includeNextDay: z.boolean().optional() }).strict(),
   z.object({ ...base, action: z.literal("commit"), taskId, digest: z.string().regex(/^[0-9a-f]{64}$/) }).strict()
 ]);
 
@@ -123,7 +126,7 @@ export function archiveHandler(store: ReturnType<typeof openArchiveStore>, key: 
     res.set("Cache-Control", "no-store");
     const { body, signature } = req.body ?? {};
     if (!key || key.type !== "public" || key.asymmetricKeyType !== "ed25519" ||
-        !body || typeof signature !== "string" || signature.length !== 88 ||
+        !body || typeof body.issuedAt !== "number" || typeof signature !== "string" || signature.length !== 88 ||
         Math.abs(clock() - body.issuedAt) > 90000 ||
         !verify(null, Buffer.from(JSON.stringify(body)), key, Buffer.from(signature, "base64"))) {
       res.status(403).json({ error: "Archive access denied" });
@@ -133,9 +136,13 @@ export function archiveHandler(store: ReturnType<typeof openArchiveStore>, key: 
     if (!parsed.success) { res.status(400).json({ error: "Invalid archive request" }); return; }
     const op = parsed.data;
     try {
-      if (op.action === "list") res.json({ ids: await store.list() });
-      else if (op.action === "snapshot") res.json(await store.snapshot(op.taskId));
-      else {
+      if (op.action === "list") {
+        res.json({ mode: store.commit ? "verified-cleanup" : "backup-only", ids: await store.list(op.includeNextDay) });
+      } else if (op.action === "snapshot") {
+        res.json(await store.snapshot(op.taskId, undefined, op.includeNextDay));
+      } else if (!store.commit) {
+        res.status(403).json({ error: "Backup only" });
+      } else {
         await store.commit(op.taskId, op.digest);
         res.json({ committed: op.taskId, digest: op.digest });
       }

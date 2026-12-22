@@ -58,6 +58,8 @@ async function fixture(t) {
   const app = express();
   app.use(express.json());
   app.post("/archive",archiveHandler(store,keys.publicKey,clock));
+  const readOnly = openArchiveStore({rows, readExport: async () => exportBytes, clock});
+  app.post("/backup",archiveHandler(readOnly,keys.publicKey,clock));
   app.post("/disabled",archiveHandler(store,null,clock));
   const http = app.listen(0,"127.0.0.1");
   await new Promise(resolve => http.once("listening",resolve));
@@ -72,8 +74,36 @@ async function fixture(t) {
     return {status:result.status, data:await result.json()};
   }
   return {db, rows, request, invalidated:()=>invalidated, setExport:value=>{exportBytes=value;},
+    backupFetch: (_, options) => fetch("http://127.0.0.1:"+http.address().port+"/backup",options),
     localFetch: (_, options) => fetch("http://127.0.0.1:"+http.address().port+"/archive",options)};
 }
+
+test("a backup-only deployment refuses even valid signed commits; early copies stay read-only", async t => {
+  t.mock.timers.enable({apis:["Date"], now:clock()});
+  const {request,backupFetch,rows}=await fixture(t);
+  const {createClient,archiveBatch}=await import("../../../operations/archive/client.mjs");
+  const {mkdtemp}=await import("node:fs/promises");
+  const {tmpdir}=await import("node:os");
+  const {join}=await import("node:path");
+  const root=await mkdtemp(join(tmpdir(),"qleda-archive-preview-"));
+  const api=createClient(keys.privateKey,backupFetch);
+  const ordinary=await api({action:"list"});
+  assert.equal(ordinary.mode,"backup-only");
+  assert.deepEqual(ordinary.ids.sort(),["t1","t2"]);
+  const snapshot=await api({action:"snapshot",taskId:"t1"});
+  const receipt={action:"commit",taskId:"t1",digest:snapshot.digest};
+  assert.equal((await request(receipt,{path:"/backup"})).status,403);
+  assert.equal((await request({action:"snapshot",taskId:"t3"},{path:"/backup"})).status,409);
+  const preview=await archiveBatch({root,request:api,includeNextDay:true});
+  assert.equal(preview.verified,3);
+  assert.equal(preview.committed,0);
+  await assert.rejects(archiveBatch({root,request:api,apply:true,includeNextDay:true}));
+  await assert.rejects(archiveBatch({root,request:api,apply:true}));
+  assert.equal(rows("SELECT * FROM tasks").length,3);
+  assert.equal(rows("SELECT * FROM task_files").length,2);
+  assert.equal(rows("SELECT * FROM audit_logs").length,1);
+  assert.equal(rows("SELECT marker FROM dashboard_versions")[0].marker,"unchanged");
+});
 
 test("end to end: a verified local batch gates both retention windows", async t => {
   t.mock.timers.enable({apis:["Date"], now:clock()});

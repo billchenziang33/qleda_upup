@@ -44,11 +44,11 @@ export async function durableWrite(path, bytes) {
   }
 }
 
-function items(snapshot, id) {
+function items(snapshot, id, includeNextDay = false) {
   const {task, files, exports, audit} = snapshot;
   if (snapshot.version !== 1 || task?.id !== id || ![files,exports,audit].every(Array.isArray)) throw Error("Incomplete snapshot");
   const days = task.status === "completed" ? 2 : 5;
-  const limit = new Date(Date.now()-days*86400000).toISOString().slice(0,10);
+  const limit = new Date(Date.now()-(days-(includeNextDay ? 1 : 0))*86400000).toISOString().slice(0,10);
   if (!["not_started","in_progress","submitted","reviewed","completed"].includes(task.status) ||
       !/^[1-9]\d{3}-\d\d-\d\d$/.test(task.dueDate) || new Date(task.dueDate).toISOString().slice(0,10)!==task.dueDate ||
       task.dueDate >= limit) throw Error("Task is not expired");
@@ -72,15 +72,18 @@ export async function verifyBackup(dir, entry) {
   const data = await readFile(join(folder, "snapshot.json"));
   if (digest(data) !== entry.digest) throw Error("Snapshot checksum mismatch");
   const snapshot = JSON.parse(data.toString("utf8"));
-  for (const {name,bytes} of items(snapshot,entry.id)) {
+  for (const {name,bytes} of items(snapshot,entry.id,entry.includeNextDay === true)) {
     if (!bytes.equals(await readFile(join(folder,name)))) throw Error("Local attachment mismatch");
   }
 }
 
-export async function archiveBatch({ root, request, apply = false }) {
-  const { ids } = await request({action:"list"});
+export async function archiveBatch({ root, request, apply = false, includeNextDay = false, requireReadOnly = false }) {
+  if (apply && (includeNextDay || requireReadOnly)) throw Error("Backup only");
+  const preview = includeNextDay ? {includeNextDay:true} : {};
+  const { ids, mode } = await request({action:"list",...preview});
+  if ((apply && mode !== "verified-cleanup") || (requireReadOnly && mode !== "backup-only")) throw Error("Unexpected archive mode");
   if (!Array.isArray(ids) || ids.some(id=>typeof id!=="string" || !id || id.length>80) || new Set(ids).size!==ids.length) throw Error("Invalid task list");
-  const result = { verified:0, committed:0, files:0, exports:0, directory:null };
+  const result = { serverMode:mode, includeNextDay, verified:0, committed:0, files:0, exports:0, directory:null };
   if (!ids.length) return result;
 
   const run = new Date().toISOString().replace(/[:.]/g,"-") + "-" + randomUUID();
@@ -88,15 +91,15 @@ export async function archiveBatch({ root, request, apply = false }) {
   const entries = [];
   await mkdir(staging,{recursive:true,mode:0o700});
   for (const id of ids) {
-    const response = await request({action:"snapshot",taskId:id});
+    const response = await request({action:"snapshot",taskId:id,...preview});
     const raw = JSON.stringify(response.snapshot);
     if (!raw || digest(raw) !== response.digest) throw Error("Server digest mismatch");
-    const payloads = items(response.snapshot,id);
+    const payloads = items(response.snapshot,id,includeNextDay);
     const folder = join(staging,response.digest);
     await mkdir(folder,{mode:0o700});
     await durableWrite(join(folder,"snapshot.json"),raw);
     for (const file of payloads) await durableWrite(join(folder,file.name),file.bytes);
-    entries.push({id,digest:response.digest});
+    entries.push({id,digest:response.digest,...preview});
     result.files += response.snapshot.files.length;
     result.exports += response.snapshot.exports.length;
   }

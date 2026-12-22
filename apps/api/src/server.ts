@@ -1466,11 +1466,10 @@ async function createParentFeedbackImage(input: {
   return { id, exportedName, exportedUrl };
 }
 
+// Backup-only release: never wire a transaction into the production archive route.
 app.post("/api/internal/teaching-archive", archiveHandler(openArchiveStore({
   rows: (sql, args) => all(sql, args),
-  transaction: async work => (await import("./db.js")).archiveTransaction(work),
-  readExport: name => readStoredFile("exports", name),
-  invalidate: invalidateDashboard
+  readExport: name => readStoredFile("exports", name)
 }), archiveVerifier()));
 
 app.get("/health", (_req, res) => {

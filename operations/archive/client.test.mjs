@@ -17,7 +17,7 @@ const fixture = id => ({
 function mock(batch, fail=false) {
   const committed=[];
   const request=async op=>{
-    if (op.action==="list") return {ids:["a","b"]};
+    if (op.action==="list") return {mode:"verified-cleanup",ids:["a","b"]};
     if (op.action==="snapshot"){
       if (op.taskId==="b" && fail) throw Error("simulated 503");
       const snapshot=fixture(op.taskId);
@@ -75,6 +75,15 @@ test("503 on another item, bad remote bytes, digest mismatch or failed directory
     if(error==="disk") await writeFile(target,"blocked");
     await assert.rejects(archiveBatch({root:target,request,apply:true}));
     assert.deepEqual(simulated.committed,[]);
+  }
+});
+
+test("scheduled backup stops on a missing or unexpected server mode",async()=>{
+  for (const mode of [undefined,"verified-cleanup"]) {
+    const operations=[];
+    const request=async op=>{ operations.push(op.action); return {mode,ids:["a"]}; };
+    await assert.rejects(archiveBatch({request,requireReadOnly:true}),/Unexpected archive mode/);
+    assert.deepEqual(operations,["list"]);
   }
 });
 

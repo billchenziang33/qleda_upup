@@ -44,10 +44,11 @@ async function run() {
     await writeFile(verifierFile,pair.publicKey.export({type:"spki",format:"pem"}),{flag:"wx"});
     return;
   }
-  if (!["--backup-only","--apply"].includes(mode) || !root || extra.length) throw Error("Explicit archive mode and directory required");
+  const includeNextDay = extra.length === 1 && extra[0] === "--include-next-day";
+  if (mode !== "--backup-only" || !root || (extra.length && !includeNextDay)) throw Error("Backup-only mode and directory required");
   const key = createPrivateKey({key:dpapi(await readFile(secretFile),false),format:"der",type:"pkcs8"});
   if (!createPublicKey(key).equals(createPublicKey(await readFile(verifierFile)))) throw Error("Verifier mismatch");
-  const result = await archiveBatch({root:resolve(root),request:createClient(key),apply:mode==="--apply"});
+  const result = await archiveBatch({root:resolve(root),request:createClient(key),requireReadOnly:true,includeNextDay});
   console.log(JSON.stringify({time:new Date().toISOString(),mode,...result}));
 }
 
