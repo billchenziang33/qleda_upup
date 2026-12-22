@@ -3,7 +3,7 @@ import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import mysql, { type Pool, type RowDataPacket } from "mysql2/promise";
 import initSqlJs, { type Database, type SqlJsStatic } from "sql.js";
-import { observeSql } from "./resource-metrics.js";
+import { observeMysqlRead, observeSql } from "./resource-metrics.js";
 import { createReadSingleFlight } from "./read-single-flight.js";
 import type { ArchiveTx } from "./teaching-archive.js";
 import type { ResultSetHeader } from "mysql2/promise";
@@ -616,8 +616,7 @@ export async function getDatabase() {
 export async function all<T>(sql: string, params: RowValue[] = []) {
   const operation = () => observeSql(async () => {
     if (useMysql) {
-      const pool = await getMysqlPool();
-      const [rows] = await pool.execute<RowDataPacket[]>(sql, params);
+      const [rows] = await observeMysqlRead(getMysqlPool, pool => pool.execute<RowDataPacket[]>(sql, params));
       return rows as T[];
     }
     const db = await getSqliteDatabase();
